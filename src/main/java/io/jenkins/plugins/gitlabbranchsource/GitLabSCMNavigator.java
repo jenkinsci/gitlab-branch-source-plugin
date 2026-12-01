@@ -461,6 +461,19 @@ public class GitLabSCMNavigator extends SCMNavigator {
                 @QueryParameter String credentialsId,
                 @QueryParameter String projectOwner,
                 @QueryParameter String serverName) {
+            if (context == null) {
+                if (!Jenkins.get().hasPermission(Jenkins.MANAGE)) {
+                    // must have admin if you want the validation without a context
+                    return FormValidation.ok();
+                }
+            } else {
+                if (!context.hasPermission(Item.EXTENDED_READ)
+                        && !context.hasPermission(CredentialsProvider.USE_ITEM)) {
+                    // must be able to read the configuration or use the item credentials if you
+                    // want the validation
+                    return FormValidation.ok();
+                }
+            }
             if (projectOwner.equals("")) {
                 return FormValidation.ok();
             }

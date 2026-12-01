@@ -13,9 +13,14 @@ import static org.mockito.ArgumentMatchers.anyString;
 import com.damnhandy.uri.template.UriTemplate;
 import hudson.Util;
 import hudson.console.ConsoleNote;
+import hudson.model.Item;
 import hudson.model.Items;
 import hudson.model.TaskListener;
+import hudson.model.User;
+import hudson.security.ACL;
+import hudson.security.ACLContext;
 import hudson.security.AccessControlled;
+import hudson.util.ListBoxModel;
 import hudson.util.StreamTaskListener;
 import io.jenkins.plugins.gitlabbranchsource.helpers.GitLabHelper;
 import io.jenkins.plugins.gitlabbranchsource.helpers.Sleeper;
@@ -35,6 +40,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import jenkins.branch.BranchSource;
+import jenkins.model.Jenkins;
 import jenkins.scm.api.SCMHead;
 import jenkins.scm.api.SCMHeadObserver;
 import jenkins.scm.api.SCMHeadOrigin;
@@ -43,6 +49,7 @@ import jenkins.scm.api.SCMSourceOwner;
 import jenkins.scm.api.mixin.ChangeRequestCheckoutStrategy;
 import org.gitlab4j.api.GitLabApi;
 import org.gitlab4j.api.GitLabApiException;
+import org.gitlab4j.api.GroupApi;
 import org.gitlab4j.api.MergeRequestApi;
 import org.gitlab4j.api.ProjectApi;
 import org.gitlab4j.api.RepositoryApi;
@@ -59,7 +66,9 @@ import org.junit.After;
 import org.junit.Before;
 import org.junit.ClassRule;
 import org.junit.Test;
+import org.jvnet.hudson.test.Issue;
 import org.jvnet.hudson.test.JenkinsRule;
+import org.jvnet.hudson.test.MockAuthorizationStrategy;
 import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
@@ -69,6 +78,11 @@ public class GitLabSCMSourceTest {
     private static final String SERVER = "server";
     private static final String PROJECT_NAME = "project";
     private static final String SOURCE_ID = "id";
+    private static final String LOW_PRIV_USER = "lowpriv";
+    private static final String AUTHORIZED_USER = "authorized";
+    private static final String GROUP_NAME = "acme-group";
+    private static final String PROJECT_PATH = "acme-group/billing-service";
+    private static final String CREDENTIALS_ID = "some-pat";
 
     @ClassRule
     public static JenkinsRule j = new JenkinsRule();
@@ -81,6 +95,9 @@ public class GitLabSCMSourceTest {
     public void setUp() {
         utilities = Mockito.mockStatic(GitLabHelper.class);
         sleeperMockedConstruction = Mockito.mockConstruction(Sleeper.class);
+        j.jenkins.setSecurityRealm(j.createDummySecurityRealm());
+        j.jenkins.setAuthorizationStrategy(
+                new MockAuthorizationStrategy().grant(Jenkins.READ).everywhere().to(LOW_PRIV_USER, AUTHORIZED_USER));
     }
 
     @After
@@ -496,5 +513,91 @@ public class GitLabSCMSourceTest {
         Mockito.verify(sleeper, Mockito.times(1)).sleep(10000);
         Mockito.verify(sleeper, Mockito.times(1)).sleep(20000);
         Mockito.verifyNoMoreInteractions(sleeper);
+    }
+
+    @Issue("SECURITY-3954")
+    @Test
+    public void doFillProjectPathItemsDeniesUserWithoutManagePermissionWhenNoItemContext() {
+        stubApiBuilderWithProject();
+        GitLabSCMSource.DescriptorImpl descriptor =
+                (GitLabSCMSource.DescriptorImpl) j.jenkins.getDescriptorOrDie(GitLabSCMSource.class);
+
+        ListBoxModel actual;
+        try (ACLContext ignored = ACL.as(User.getOrCreateByIdOrFullName(LOW_PRIV_USER))) {
+            actual = descriptor.doFillProjectPathItems(null, CREDENTIALS_ID, SERVER, GROUP_NAME);
+        }
+
+        utilities.verify(() -> GitLabHelper.apiBuilder(any(), anyString(), anyString()), Mockito.never());
+        assertTrue(actual.stream().noneMatch(o -> PROJECT_PATH.equals(o.value)), "must not disclose the project path");
+    }
+
+    @Issue("SECURITY-3954")
+    @Test
+    public void doFillXxxItemsAllDenyUserWithOnlyItemReadOnTheJob() throws IOException {
+        stubApiBuilderWithProject();
+        ((MockAuthorizationStrategy) j.jenkins.getAuthorizationStrategy())
+                .grant(Item.READ)
+                .everywhere()
+                .to(LOW_PRIV_USER);
+        WorkflowMultiBranchProject job = j.createProject(WorkflowMultiBranchProject.class);
+        GitLabSCMSource.DescriptorImpl descriptor =
+                (GitLabSCMSource.DescriptorImpl) j.jenkins.getDescriptorOrDie(GitLabSCMSource.class);
+
+        try (ACLContext ignored = ACL.as(User.getOrCreateByIdOrFullName(LOW_PRIV_USER))) {
+            // denied doFillXxx methods echo back the current value instead of the real list,
+            // so an empty/placeholder current value must come back unchanged
+            ListBoxModel serverItems = descriptor.doFillServerNameItems(job, "");
+            assertEquals(1, serverItems.size());
+            assertEquals("", serverItems.get(0).value);
+
+            ListBoxModel credentialsItems = descriptor.doFillCredentialsIdItems(job, SERVER, CREDENTIALS_ID);
+            assertEquals(1, credentialsItems.size());
+            assertEquals(CREDENTIALS_ID, credentialsItems.get(0).value);
+
+            ListBoxModel actual = descriptor.doFillProjectPathItems(job, CREDENTIALS_ID, SERVER, GROUP_NAME);
+            assertTrue(
+                    actual.stream().noneMatch(o -> PROJECT_PATH.equals(o.value)), "must not disclose the project path");
+        }
+
+        utilities.verify(
+                () -> GitLabHelper.apiBuilder(any(AccessControlled.class), anyString(), anyString()), Mockito.never());
+    }
+
+    @Test
+    public void doFillProjectPathItemsAllowsUserWithCredentialsViewPermission() throws IOException {
+        stubApiBuilderWithProject();
+        ((MockAuthorizationStrategy) j.jenkins.getAuthorizationStrategy())
+                .grant(Item.READ, Item.EXTENDED_READ)
+                .everywhere()
+                .to(AUTHORIZED_USER);
+        WorkflowMultiBranchProject job = j.createProject(WorkflowMultiBranchProject.class);
+        GitLabSCMSource.DescriptorImpl descriptor =
+                (GitLabSCMSource.DescriptorImpl) j.jenkins.getDescriptorOrDie(GitLabSCMSource.class);
+
+        ListBoxModel actual;
+        try (ACLContext ignored = ACL.as(User.getOrCreateByIdOrFullName(AUTHORIZED_USER))) {
+            actual = descriptor.doFillProjectPathItems(job, CREDENTIALS_ID, SERVER, GROUP_NAME);
+        }
+
+        utilities.verify(
+                () -> GitLabHelper.apiBuilder(any(AccessControlled.class), anyString(), anyString()), Mockito.times(1));
+        assertTrue(actual.stream().anyMatch(o -> PROJECT_PATH.equals(o.value)));
+    }
+
+    private void stubApiBuilderWithProject() {
+        Project project = new Project();
+        project.setPathWithNamespace(PROJECT_PATH);
+        GroupApi groupApi = Mockito.mock(GroupApi.class);
+        try {
+            Mockito.when(groupApi.getProjects(GROUP_NAME)).thenReturn(List.of(project));
+        } catch (GitLabApiException e) {
+            throw new AssertionError(e);
+        }
+        GitLabApi gitLabApi = Mockito.mock(GitLabApi.class);
+        Mockito.when(gitLabApi.getGroupApi()).thenReturn(groupApi);
+        GitLabServers.get().addServer(new GitLabServer("", SERVER, ""));
+        utilities
+                .when(() -> GitLabHelper.apiBuilder(any(), anyString(), anyString()))
+                .thenReturn(gitLabApi);
     }
 }

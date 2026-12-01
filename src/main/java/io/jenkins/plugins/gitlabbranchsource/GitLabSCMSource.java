@@ -1368,6 +1368,19 @@ public class GitLabSCMSource extends AbstractGitSCMSource {
                 @QueryParameter String credentialsId,
                 @QueryParameter String serverName,
                 @QueryParameter String projectOwner) {
+            if (context == null) {
+                if (!Jenkins.get().hasPermission(Jenkins.MANAGE)) {
+                    // must have admin if you want the list without a context
+                    return new StandardListBoxModel().includeEmptyValue();
+                }
+            } else {
+                if (!context.hasPermission(Item.EXTENDED_READ)
+                        && !context.hasPermission(CredentialsProvider.USE_ITEM)) {
+                    // must be able to read the configuration or use the item credentials if you
+                    // want the list, same bar as the sibling serverName/credentialsId dropdowns
+                    return new StandardListBoxModel().includeEmptyValue();
+                }
+            }
             List<GitLabServer> gitLabServers = GitLabServers.get().getServers();
             if (gitLabServers.size() == 0) {
                 return new StandardListBoxModel().includeEmptyValue();
