@@ -15,6 +15,7 @@ import hudson.scm.RepositoryBrowser;
 import java.io.IOException;
 import java.net.URL;
 import net.sf.json.JSONObject;
+import org.apache.commons.codec.digest.DigestUtils;
 import org.jenkinsci.Symbol;
 import org.kohsuke.stapler.DataBoundConstructor;
 import org.kohsuke.stapler.StaplerRequest2;
@@ -71,7 +72,8 @@ public class GitLabBrowser extends GitRepositoryBrowser {
                 .fragment(UriTemplateBuilder.var("diff"))
                 .build()
                 .set("changeSet", path.getChangeSet().getId())
-                .set("diff", "#diff-" + getIndexOfPath(path))
+                // GitLab anchors each file of a commit page by the SHA-1 of its path
+                .set("diff", DigestUtils.sha1Hex(path.getPath()))
                 .expand());
     }
 
