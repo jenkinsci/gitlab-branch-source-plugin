@@ -36,8 +36,6 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
 import java.util.logging.Logger;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 import jenkins.branch.MultiBranchProject;
 import jenkins.plugins.git.GitTagSCMRevision;
 import jenkins.scm.api.SCMHead;
@@ -50,7 +48,6 @@ import org.gitlab4j.api.Constants;
 import org.gitlab4j.api.GitLabApi;
 import org.gitlab4j.api.GitLabApiException;
 import org.gitlab4j.api.models.CommitStatus;
-import org.gitlab4j.api.models.MergeRequest;
 import org.jenkinsci.plugins.displayurlapi.DisplayURLProvider;
 
 /**
@@ -67,8 +64,6 @@ public class GitLabPipelineStatusNotifier {
     static final String GITLAB_PIPELINE_STATUS_PREFIX = "jenkinsci";
 
     static final String GITLAB_PIPELINE_STATUS_DELIMITER = "/";
-
-    static final Pattern MERGE_REQUEST_JOB_NAME_FORMAT = Pattern.compile("MR-(\\d+)(|-(merge|head))");
 
     private static String getRootUrl(Run<?, ?> build) {
         try {
@@ -216,7 +211,7 @@ public class GitLabPipelineStatusNotifier {
     static String getRevisionRef(final SCMRevision revision) {
         final String refName;
         if (revision instanceof MergeRequestSCMRevision) {
-            refName = ((MergeRequestSCMRevision) revision).getOrigin().getHead().getName();
+            refName = "refs/merge-requests/" + ((MergeRequestSCMHead) revision.getHead()).getId() + "/head";
         } else {
             refName = revision.getHead().getName();
         }
@@ -313,35 +308,16 @@ public class GitLabPipelineStatusNotifier {
         }
     }
 
-    /**
-     * Retrieves the source project ID for a merge request
-     */
-    static Long getSourceProjectId(Job job, GitLabApi gitLabApi, String projectPath) {
-        LOGGER.log(Level.INFO, "Getting source project ID from MR");
-        Matcher m = MERGE_REQUEST_JOB_NAME_FORMAT.matcher(job.getName());
-        if (!m.matches()) {
-            LOGGER.log(
-                    Level.WARNING,
-                    String.format(
-                            "Job name does not match expected format: [%s], [%s]",
-                            job.getName(), MERGE_REQUEST_JOB_NAME_FORMAT.pattern()));
-            return null;
-        }
-
-        Long mrId = Long.parseLong(m.group(1));
-        MergeRequest mr;
-        try {
-            mr = gitLabApi.getMergeRequestApi().getMergeRequest(projectPath, mrId);
-        } catch (GitLabApiException e) {
-            if (!e.getMessage().contains(("Cannot transition status"))) {
-                LOGGER.log(Level.WARNING, String.format("Exception caught: %s", e.getMessage()));
-            }
-            return null;
-        }
-        Long sourceProjectId = mr.getSourceProjectId();
-        LOGGER.log(Level.INFO, "Got source project ID from MR: {0}", String.valueOf(sourceProjectId));
-
-        return sourceProjectId;
+    static void sendCommitStatus(
+            GitLabApi gitLabApi,
+            String projectPath,
+            String hash,
+            Constants.CommitBuildState state,
+            CommitStatus status,
+            SCMRevision revision)
+            throws GitLabApiException {
+        status.setRef(getRevisionRef(revision));
+        gitLabApi.getCommitsApi().addCommitStatus(projectPath, hash, state, status);
     }
 
     /**
@@ -430,7 +406,6 @@ public class GitLabPipelineStatusNotifier {
         try {
             EnvVars envVars = build.getEnvironment(listener);
             status.setName(getStatusName(sourceContext, build, envVars, revision));
-            status.setRef(getRevisionRef(revision));
 
             final JobScheduledListener jsl =
                     ExtensionList.lookup(QueueListener.class).get(JobScheduledListener.class);
@@ -446,16 +421,7 @@ public class GitLabPipelineStatusNotifier {
                         GitLabHelper.apiBuilder(build.getParent(), source.getServerName(), source.getCredentialsId());
                 LOGGER.log(Level.FINE, String.format("Notifiying commit: %s", hash));
 
-                if (revision instanceof MergeRequestSCMRevision) {
-                    Long projectId = getSourceProjectId(build.getParent(), gitLabApi, source.getProjectPath());
-                    status.setRef(((MergeRequestSCMRevision) revision)
-                            .getOrigin()
-                            .getHead()
-                            .getName());
-                    gitLabApi.getCommitsApi().addCommitStatus(projectId, hash, state, status);
-                } else {
-                    gitLabApi.getCommitsApi().addCommitStatus(source.getProjectPath(), hash, state, status);
-                }
+                sendCommitStatus(gitLabApi, source.getProjectPath(), hash, state, status, revision);
 
                 listener.getLogger().format("[GitLab Pipeline Status] Notified%n");
             } catch (GitLabApiException e) {
@@ -529,7 +495,6 @@ public class GitLabPipelineStatusNotifier {
                     Node n = c == null ? null : c.getNode();
                     EnvVars envVars = job.getEnvironment(n, listener);
                     status.setName(getStatusName(sourceContext, job, envVars, revision));
-                    status.setRef(getRevisionRef(revision));
 
                     String url;
                     try {
@@ -560,16 +525,7 @@ public class GitLabPipelineStatusNotifier {
                             resolving.remove(job);
                         }
 
-                        if (revision instanceof MergeRequestSCMRevision) {
-                            Long projectId = getSourceProjectId(job, gitLabApi, source.getProjectPath());
-                            status.setRef(((MergeRequestSCMRevision) revision)
-                                    .getOrigin()
-                                    .getHead()
-                                    .getName());
-                            gitLabApi.getCommitsApi().addCommitStatus(projectId, hash, state, status);
-                        } else {
-                            gitLabApi.getCommitsApi().addCommitStatus(source.getProjectPath(), hash, state, status);
-                        }
+                        sendCommitStatus(gitLabApi, source.getProjectPath(), hash, state, status, revision);
 
                         LOGGER.log(Level.INFO, "{0} Notified", job.getFullName());
                     } catch (GitLabApiException e) {
