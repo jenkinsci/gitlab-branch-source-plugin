@@ -35,41 +35,41 @@ import jenkins.scm.api.SCMSource;
 import jenkins.scm.impl.NullSCMSource;
 import org.jenkinsci.plugins.workflow.job.WorkflowJob;
 import org.jenkinsci.plugins.workflow.multibranch.WorkflowMultiBranchProject;
-import org.junit.Before;
-import org.junit.Rule;
-import org.junit.Test;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 import org.jvnet.hudson.test.JenkinsRule;
 import org.jvnet.hudson.test.TestExtension;
+import org.jvnet.hudson.test.junit.jupiter.WithJenkins;
 import org.mockito.Mockito;
 
-public class GitLabPipelineStatusNotifierOrphanedJobTest {
+@WithJenkins
+class GitLabPipelineStatusNotifierOrphanedJobTest {
 
     private static final String SOURCE_ID = "gitlab-source";
     private static final String GIT_SOURCE_ID = "git-source";
     private static final String BRANCH = "feature";
 
-    @Rule
-    public JenkinsRule j = new JenkinsRule();
-
+    private JenkinsRule j;
     private WorkflowMultiBranchProject project;
     private GitLabSCMSource source;
 
-    @Before
-    public void setUp() throws Exception {
+    @BeforeEach
+    void setUp(JenkinsRule j) throws Exception {
+        this.j = j;
         project = j.createProject(WorkflowMultiBranchProject.class, "project");
         source = new GitLabSCMSourceBuilder(SOURCE_ID, "server", "creds", "owner", "group/project", "project").build();
         project.getSourcesList().add(new BranchSource(source));
     }
 
     @Test
-    public void resolves_source_of_live_branch_job() {
+    void resolves_source_of_live_branch_job() {
         WorkflowJob job = gitLabBranchJob(project);
 
         assertThat(GitLabPipelineStatusNotifier.getSource(run(job, revisionAction())), sameInstance(source));
     }
 
     @Test
-    public void recovers_source_of_orphaned_branch_job_from_revision_action() {
+    void recovers_source_of_orphaned_branch_job_from_revision_action() {
         WorkflowJob job = orphan(project, gitLabBranchJob(project));
         assertThat(SCMSource.SourceByItem.findSource(job), instanceOf(NullSCMSource.class));
 
@@ -77,7 +77,7 @@ public class GitLabPipelineStatusNotifierOrphanedJobTest {
     }
 
     @Test
-    public void skips_revision_action_without_source_id() {
+    void skips_revision_action_without_source_id() {
         WorkflowJob job = orphan(project, gitLabBranchJob(project));
         SCMRevisionAction unattributed = new SCMRevisionAction(revision());
 
@@ -87,7 +87,7 @@ public class GitLabPipelineStatusNotifierOrphanedJobTest {
     }
 
     @Test
-    public void skips_revision_action_of_another_scm() {
+    void skips_revision_action_of_another_scm() {
         project.getSourcesList().add(new BranchSource(gitSource()));
         WorkflowJob job = orphan(project, gitLabBranchJob(project));
 
@@ -95,7 +95,7 @@ public class GitLabPipelineStatusNotifierOrphanedJobTest {
     }
 
     @Test
-    public void skips_revision_action_of_source_removed_from_project() {
+    void skips_revision_action_of_source_removed_from_project() {
         WorkflowJob job = orphan(project, gitLabBranchJob(project));
         project.getSourcesList().clear();
 
@@ -103,18 +103,18 @@ public class GitLabPipelineStatusNotifierOrphanedJobTest {
     }
 
     @Test
-    public void warns_on_completion_of_orphaned_branch_job_without_revision() {
+    void warns_on_completion_of_orphaned_branch_job_without_revision() {
         assertWarnsOnCompletionWithoutRevision(new BranchSCMHead(BRANCH));
     }
 
     @Test
-    public void warns_on_completion_of_orphaned_merge_request_job_without_revision() {
+    void warns_on_completion_of_orphaned_merge_request_job_without_revision() {
         assertWarnsOnCompletionWithoutRevision(
                 new MergeRequestSCMHead("MR-1", 1, new BranchSCMHead("main"), null, null, null, null, null, null));
     }
 
     @Test
-    public void warns_on_completion_of_orphaned_tag_job_without_revision() {
+    void warns_on_completion_of_orphaned_tag_job_without_revision() {
         assertWarnsOnCompletionWithoutRevision(new GitLabTagSCMHead("v1.0", 0));
     }
 
@@ -128,7 +128,7 @@ public class GitLabPipelineStatusNotifierOrphanedJobTest {
     }
 
     @Test
-    public void stays_silent_for_orphaned_branch_job_of_another_scm() throws Exception {
+    void stays_silent_for_orphaned_branch_job_of_another_scm() throws Exception {
         WorkflowMultiBranchProject other = j.createProject(WorkflowMultiBranchProject.class, "other");
         other.getSourcesList().add(new BranchSource(gitSource()));
         WorkflowJob job = orphan(other, gitBranchJob(other));
@@ -138,7 +138,7 @@ public class GitLabPipelineStatusNotifierOrphanedJobTest {
     }
 
     @Test
-    public void stays_silent_for_orphaned_branch_job_of_another_scm_in_mixed_project() {
+    void stays_silent_for_orphaned_branch_job_of_another_scm_in_mixed_project() {
         project.getSourcesList().add(new BranchSource(gitSource()));
         WorkflowJob job = orphan(project, gitBranchJob(project));
 
@@ -147,7 +147,7 @@ public class GitLabPipelineStatusNotifierOrphanedJobTest {
     }
 
     @Test
-    public void stays_silent_for_job_outside_multibranch_project() throws Exception {
+    void stays_silent_for_job_outside_multibranch_project() throws Exception {
         FreeStyleProject freestyle = j.createFreeStyleProject();
 
         assertThat(GitLabPipelineStatusNotifier.getSource(run(freestyle)), nullValue());
@@ -155,7 +155,7 @@ public class GitLabPipelineStatusNotifierOrphanedJobTest {
     }
 
     @Test
-    public void stays_silent_for_null_source_outside_multibranch_project() throws Exception {
+    void stays_silent_for_null_source_outside_multibranch_project() throws Exception {
         FreeStyleProject freestyle = j.createFreeStyleProject();
         assertThat(SCMSource.SourceByItem.findSource(freestyle), instanceOf(NullSCMSource.class));
 

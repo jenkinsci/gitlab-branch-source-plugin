@@ -1,9 +1,9 @@
 package io.jenkins.plugins.gitlabbranchsource;
 
-import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertNotNull;
-import static org.junit.Assert.assertNull;
-import static org.junit.Assert.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
@@ -19,17 +19,23 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import javaposse.jobdsl.plugin.ExecuteDslScripts;
 import org.jenkinsci.plugins.workflow.multibranch.WorkflowMultiBranchProject;
-import org.junit.Rule;
-import org.junit.Test;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 import org.jvnet.hudson.test.JenkinsRule;
+import org.jvnet.hudson.test.junit.jupiter.WithJenkins;
 
-public class GitLabJobDslTest {
+@WithJenkins
+class GitLabJobDslTest {
 
-    @Rule
-    public JenkinsRule j = new JenkinsRule();
+    private JenkinsRule j;
+
+    @BeforeEach
+    void setUp(JenkinsRule j) {
+        this.j = j;
+    }
 
     @Test
-    public void unchangedSeedRetriesAfterMissingServerIsConfigured() throws Exception {
+    void unchangedSeedRetriesAfterMissingServerIsConfigured() throws Exception {
         try (GitLabFixture gitlab = new GitLabFixture()) {
             FreeStyleProject seed = createSeed();
             runSeed(seed);
@@ -44,7 +50,7 @@ public class GitLabJobDslTest {
     }
 
     @Test
-    public void unchangedSeedRetriesAfterGitLabOutage() throws Exception {
+    void unchangedSeedRetriesAfterGitLabOutage() throws Exception {
         try (GitLabFixture gitlab = new GitLabFixture()) {
             gitlab.configureServer();
             gitlab.available = false;
@@ -77,9 +83,9 @@ public class GitLabJobDslTest {
 
     private static void assertRecovered(WorkflowMultiBranchProject project, GitLabFixture gitlab) throws IOException {
         assertEquals(
-                Files.readString(project.getComputation().getLogFile().toPath()),
                 Result.SUCCESS,
-                project.getComputation().getResult());
+                project.getComputation().getResult(),
+                Files.readString(project.getComputation().getLogFile().toPath()));
         assertEquals(Long.valueOf(42), source(project).getProjectId());
         assertEquals("git@gitlab.example:group/project.git", source(project).getSshRemote());
         assertEquals("https://gitlab.example/group/project.git", source(project).getHttpRemote());

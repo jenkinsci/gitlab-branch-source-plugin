@@ -189,12 +189,11 @@ class GitLabAvatarCacheFetchTest {
         GitLabApi api = mock(GitLabApi.class);
         ProjectApi projects = mock(ProjectApi.class);
         when(api.getProjectApi()).thenReturn(projects);
-        byte[] body =
-                switch (response) {
-                    case "image", "throws" -> png;
-                    case "invalid" -> new byte[] {1, 2, 3};
-                    default -> new byte[0];
-                };
+        byte[] body = switch (response) {
+            case "image", "throws" -> png;
+            case "invalid" -> new byte[] {1, 2, 3};
+            default -> new byte[0];
+        };
         ByteArrayInputStream stream = spy(new ByteArrayInputStream(body));
         if ("throws".equals(response)) {
             doThrow(new IOException("read failed")).when(stream).read(any(byte[].class), anyInt(), anyInt());
