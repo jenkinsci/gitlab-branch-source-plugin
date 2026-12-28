@@ -40,6 +40,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import jenkins.branch.MultiBranchProject;
@@ -81,6 +82,40 @@ public class GitLabPipelineStatusNotifier {
     static final String MERGE_REQUEST_REF_PREFIX = "refs/merge-requests/";
 
     private static final int MR_PIPELINES_PAGE_SIZE = 100;
+
+    /**
+     * Pure ref-counted per-stream locks keyed by
+     * {@code (serverUrl, projectPath, mrIid, hash, statusName)}. Entries exist only while at least
+     * one notification for that stream is actively executing and are removed immediately on release.
+     */
+    private static final Map<StatusStreamKey, LockRef> STATUS_STREAM_LOCKS = new HashMap<>();
+
+    private static final class LockRef {
+        private int inUseCount;
+    }
+
+    private static LockRef acquireStatusLock(StatusStreamKey key) {
+        synchronized (STATUS_STREAM_LOCKS) {
+            LockRef lock = STATUS_STREAM_LOCKS.computeIfAbsent(key, k -> new LockRef());
+            lock.inUseCount++;
+            return lock;
+        }
+    }
+
+    private static void releaseStatusLock(StatusStreamKey key, LockRef lock) {
+        synchronized (STATUS_STREAM_LOCKS) {
+            lock.inUseCount--;
+            if (lock.inUseCount == 0) {
+                STATUS_STREAM_LOCKS.remove(key, lock);
+            }
+        }
+    }
+
+    static int activeStatusLockCount() {
+        synchronized (STATUS_STREAM_LOCKS) {
+            return STATUS_STREAM_LOCKS.size();
+        }
+    }
 
     private static String getRootUrl(Run<?, ?> build) {
         try {
@@ -341,7 +376,7 @@ public class GitLabPipelineStatusNotifier {
             CommitStatus status,
             SCMRevision revision)
             throws GitLabApiException {
-        sendCommitStatus(gitLabApi, projectPath, hash, state, status, revision, null);
+        sendCommitStatus(gitLabApi, projectPath, hash, state, status, revision, null, null);
     }
 
     static void sendCommitStatus(
@@ -353,13 +388,36 @@ public class GitLabPipelineStatusNotifier {
             SCMRevision revision,
             String ownerJobUrl)
             throws GitLabApiException {
+        sendCommitStatus(gitLabApi, projectPath, hash, state, status, revision, ownerJobUrl, null);
+    }
+
+    static boolean sendCommitStatus(
+            GitLabApi gitLabApi,
+            String projectPath,
+            String hash,
+            Constants.CommitBuildState state,
+            CommitStatus status,
+            SCMRevision revision,
+            String ownerJobUrl,
+            BooleanSupplier shouldSend)
+            throws GitLabApiException {
         if (!(revision instanceof MergeRequestSCMRevision)) {
+            if (shouldSend != null && !shouldSend.getAsBoolean()) {
+                return false;
+            }
             status.setRef(getRevisionRef(revision));
             gitLabApi.getCommitsApi().addCommitStatus(projectPath, hash, state, status);
-            return;
+            return true;
         }
-        sendMergeRequestCommitStatus(
-                gitLabApi, projectPath, hash, state, status, (MergeRequestSCMRevision) revision, ownerJobUrl);
+        return sendMergeRequestCommitStatus(
+                gitLabApi,
+                projectPath,
+                hash,
+                state,
+                status,
+                (MergeRequestSCMRevision) revision,
+                ownerJobUrl,
+                shouldSend);
     }
 
     /**
@@ -374,6 +432,12 @@ public class GitLabPipelineStatusNotifier {
      * pipelines (in the target or fork project) as well as existing branch pipelines, while falling
      * back to {@code (sourceProjectId, sourceBranch)} preserves Jenkins-only and no-CI fork flows.
      *
+     * <p>Routing, submission, and reconciliation are serialized per
+     * {@code (serverUrl, projectPath, mrIid, hash, statusName)} using a temporary ref-counted lock
+     * (removed immediately when idle), and {@code shouldSend} is checked both before pipeline lookup
+     * and before posting so delayed queued callbacks cannot post {@code PENDING} after a build has
+     * started or completed.
+     *
      * <p>When multiple MR pipelines match {@code hash} during a {@code RUNNING} or terminal update
      * (for example, a {@code merge_request_event} pipeline appeared after an early fallback
      * {@code PENDING}, or a newer pipeline was triggered for the same SHA), any other potentially
@@ -382,61 +446,95 @@ public class GitLabPipelineStatusNotifier {
      * reconciled statelessly from GitLab so superseded statuses are not stranded even across Jenkins
      * restarts.
      */
-    private static void sendMergeRequestCommitStatus(
+    private static boolean sendMergeRequestCommitStatus(
             GitLabApi gitLabApi,
             String projectPath,
             String hash,
             Constants.CommitBuildState state,
             CommitStatus status,
             MergeRequestSCMRevision revision,
-            String ownerJobUrl)
+            String ownerJobUrl,
+            BooleanSupplier shouldSend)
             throws GitLabApiException {
         MergeRequestSCMHead mrHead = (MergeRequestSCMHead) revision.getHead();
         String sourceBranch = getRevisionRef(revision);
         Long mrIid = parseMergeRequestIid(mrHead);
+        StatusStreamKey lockKey =
+                new StatusStreamKey(normalizeServerUrl(gitLabApi), projectPath, mrIid, hash, status.getName());
+        LockRef lock = acquireStatusLock(lockKey);
 
-        List<Pipeline> matchingPipelines = mrIid != null
-                ? findMatchingMergeRequestPipelines(gitLabApi, projectPath, mrIid, hash)
-                : Collections.emptyList();
-        Pipeline matchingPipeline = selectMergeRequestPipeline(matchingPipelines, hash);
-
-        MergeRequest mergeRequest = null;
-        if (matchingPipeline == null && mrIid != null) {
-            mergeRequest = getMergeRequest(gitLabApi, projectPath, mrIid);
-            if (mergeRequest != null) {
-                Pipeline headPipeline = mergeRequest.getHeadPipeline();
-                if (isMatchingPipeline(headPipeline, hash)) {
-                    matchingPipeline = headPipeline;
+        synchronized (lock) {
+            try {
+                if (shouldSend != null && !shouldSend.getAsBoolean()) {
+                    return false;
                 }
-            }
-        }
 
-        Object targetProject;
-        if (matchingPipeline != null) {
-            targetProject = matchingPipeline.getProjectId();
-            if (targetProject == null) {
-                if (isMergeRequestRef(matchingPipeline.getRef())) {
-                    targetProject = projectPath;
-                } else {
-                    if (mergeRequest == null && mrIid != null) {
-                        mergeRequest = getMergeRequest(gitLabApi, projectPath, mrIid);
+                List<Pipeline> matchingPipelines = mrIid != null
+                        ? findMatchingMergeRequestPipelines(gitLabApi, projectPath, mrIid, hash)
+                        : Collections.emptyList();
+                Pipeline matchingPipeline = selectMergeRequestPipeline(matchingPipelines, hash);
+
+                MergeRequest mergeRequest = null;
+                if (matchingPipeline == null && mrIid != null) {
+                    mergeRequest = getMergeRequest(gitLabApi, projectPath, mrIid);
+                    if (mergeRequest != null) {
+                        Pipeline headPipeline = mergeRequest.getHeadPipeline();
+                        if (isMatchingPipeline(headPipeline, hash)) {
+                            matchingPipeline = headPipeline;
+                        }
                     }
-                    targetProject = resolveFallbackProject(mergeRequest, mrHead, projectPath);
                 }
-            }
-            status.setRef(matchingPipeline.getRef());
-            status.setPipelineId(matchingPipeline.getId());
-        } else {
-            targetProject = resolveFallbackProject(mergeRequest, mrHead, projectPath);
-            status.setRef(sourceBranch);
-            status.setPipelineId(null);
-        }
 
-        CommitStatus created;
-        try {
-            created = gitLabApi.getCommitsApi().addCommitStatus(targetProject, hash, state, status);
-        } catch (GitLabApiException e) {
-            if (isCannotTransitionStatus(e)) {
+                Object targetProject;
+                if (matchingPipeline != null) {
+                    targetProject = matchingPipeline.getProjectId();
+                    if (targetProject == null) {
+                        if (isMergeRequestRef(matchingPipeline.getRef())) {
+                            targetProject = projectPath;
+                        } else {
+                            if (mergeRequest == null && mrIid != null) {
+                                mergeRequest = getMergeRequest(gitLabApi, projectPath, mrIid);
+                            }
+                            targetProject = resolveFallbackProject(mergeRequest, mrHead, projectPath);
+                        }
+                    }
+                    status.setRef(matchingPipeline.getRef());
+                    status.setPipelineId(matchingPipeline.getId());
+                } else {
+                    targetProject = resolveFallbackProject(mergeRequest, mrHead, projectPath);
+                    status.setRef(sourceBranch);
+                    status.setPipelineId(null);
+                }
+
+                if (shouldSend != null && !shouldSend.getAsBoolean()) {
+                    return false;
+                }
+
+                CommitStatus created;
+                try {
+                    created = gitLabApi.getCommitsApi().addCommitStatus(targetProject, hash, state, status);
+                } catch (GitLabApiException e) {
+                    if (isCannotTransitionStatus(e)) {
+                        reconcileSupersededPipelines(
+                                gitLabApi,
+                                projectPath,
+                                mrIid,
+                                mrHead,
+                                mergeRequest,
+                                matchingPipelines,
+                                hash,
+                                state,
+                                status,
+                                ownerJobUrl,
+                                status.getRef(),
+                                status.getPipelineId());
+                    }
+                    throw e;
+                }
+                Long postedPipelineId = (created != null && created.getPipelineId() != null)
+                        ? created.getPipelineId()
+                        : status.getPipelineId();
+
                 reconcileSupersededPipelines(
                         gitLabApi,
                         projectPath,
@@ -449,26 +547,24 @@ public class GitLabPipelineStatusNotifier {
                         status,
                         ownerJobUrl,
                         status.getRef(),
-                        status.getPipelineId());
+                        postedPipelineId);
+                return true;
+            } finally {
+                releaseStatusLock(lockKey, lock);
             }
-            throw e;
         }
-        Long postedPipelineId =
-                (created != null && created.getPipelineId() != null) ? created.getPipelineId() : status.getPipelineId();
+    }
 
-        reconcileSupersededPipelines(
-                gitLabApi,
-                projectPath,
-                mrIid,
-                mrHead,
-                mergeRequest,
-                matchingPipelines,
-                hash,
-                state,
-                status,
-                ownerJobUrl,
-                status.getRef(),
-                postedPipelineId);
+    private static String normalizeServerUrl(GitLabApi gitLabApi) {
+        String url = gitLabApi.getGitLabServerUrl();
+        if (url == null) {
+            return "";
+        }
+        String normalized = url.trim();
+        while (normalized.endsWith("/")) {
+            normalized = normalized.substring(0, normalized.length() - 1);
+        }
+        return normalized;
     }
 
     private static boolean isCannotTransitionStatus(GitLabApiException e) {
@@ -737,6 +833,43 @@ public class GitLabPipelineStatusNotifier {
             return candidate;
         }
         return currentBest;
+    }
+
+    private static final class StatusStreamKey {
+        private final String serverUrl;
+        private final String projectPath;
+        private final Long mrIid;
+        private final String hash;
+        private final String statusName;
+
+        private StatusStreamKey(String serverUrl, String projectPath, Long mrIid, String hash, String statusName) {
+            this.serverUrl = serverUrl;
+            this.projectPath = projectPath;
+            this.mrIid = mrIid;
+            this.hash = hash;
+            this.statusName = statusName;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (!(o instanceof StatusStreamKey)) {
+                return false;
+            }
+            StatusStreamKey that = (StatusStreamKey) o;
+            return Objects.equals(serverUrl, that.serverUrl)
+                    && Objects.equals(projectPath, that.projectPath)
+                    && Objects.equals(mrIid, that.mrIid)
+                    && Objects.equals(hash, that.hash)
+                    && Objects.equals(statusName, that.statusName);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(serverUrl, projectPath, mrIid, hash, statusName);
+        }
     }
 
     private static final class ProjectRefKey {
@@ -1015,23 +1148,25 @@ public class GitLabPipelineStatusNotifier {
                     try {
                         GitLabApi gitLabApi =
                                 GitLabHelper.apiBuilder(job, source.getServerName(), source.getCredentialsId());
-                        // check are we still the task to set pending
-                        synchronized (resolving) {
-                            if (!nonce.equals(resolving.get(job))) {
-                                // it's not our nonce, so drop
-                                LOGGER.log(
-                                        Level.INFO,
-                                        "{0} has already started, skipping notification of queued",
-                                        job.getFullName());
-                                return;
-                            }
-                            // it is our nonce, so remove it
-                            resolving.remove(job);
+
+                        boolean notified = sendCommitStatus(
+                                gitLabApi,
+                                source.getProjectPath(),
+                                hash,
+                                state,
+                                status,
+                                revision,
+                                url,
+                                () -> isPendingNonceCurrent(job, nonce));
+
+                        if (notified) {
+                            LOGGER.log(Level.INFO, "{0} Notified", job.getFullName());
+                        } else {
+                            LOGGER.log(
+                                    Level.INFO,
+                                    "{0} has already started, skipping notification of queued",
+                                    job.getFullName());
                         }
-
-                        sendCommitStatus(gitLabApi, source.getProjectPath(), hash, state, status, revision, url);
-
-                        LOGGER.log(Level.INFO, "{0} Notified", job.getFullName());
                     } catch (GitLabApiException e) {
                         if (!isCannotTransitionStatus(e)) {
                             LOGGER.log(Level.WARNING, String.format("Exception caught: %s", e.getMessage()));
@@ -1043,8 +1178,24 @@ public class GitLabPipelineStatusNotifier {
                             "Could not send commit status notification for " + job.getFullName() + " to "
                                     + source.getServerName(),
                             e);
+                } finally {
+                    clearPendingNonce(job, nonce);
                 }
             });
+        }
+
+        private boolean isPendingNonceCurrent(Job<?, ?> job, Long nonce) {
+            synchronized (resolving) {
+                return nonce.equals(resolving.get(job));
+            }
+        }
+
+        private void clearPendingNonce(Job<?, ?> job, Long nonce) {
+            synchronized (resolving) {
+                if (nonce.equals(resolving.get(job))) {
+                    resolving.remove(job);
+                }
+            }
         }
     }
 

@@ -17,6 +17,12 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import jenkins.plugins.git.GitTagSCMHead;
 import jenkins.plugins.git.GitTagSCMRevision;
 import jenkins.scm.api.SCMRevision;
@@ -957,6 +963,87 @@ class GitLabPipelineStatusNotifierTest {
                 .addCommitStatus(eq(42L), eq("source-sha"), eq(Constants.CommitBuildState.CANCELED), Mockito.any());
         Mockito.verify(commitsApi)
                 .addCommitStatus(eq(99L), eq("source-sha"), eq(Constants.CommitBuildState.CANCELED), Mockito.any());
+    }
+
+    @Test
+    void should_drop_obsolete_queued_notification_stalled_during_mr_lookup_and_serialize_stream() throws Exception {
+        GitLabApi api = Mockito.mock(GitLabApi.class);
+        CommitsApi commitsApi = Mockito.mock(CommitsApi.class);
+        MergeRequestApi mrApi = Mockito.mock(MergeRequestApi.class);
+        Mockito.when(api.getGitLabServerUrl()).thenReturn("https://gitlab.example.com");
+        Mockito.when(api.getCommitsApi()).thenReturn(commitsApi);
+        Mockito.when(api.getMergeRequestApi()).thenReturn(mrApi);
+
+        Pipeline older500 = pipeline(500L, 42L, "source-sha", "refs/merge-requests/123/head", "merge_request_event");
+        Pipeline newer505 = pipeline(505L, 42L, "source-sha", "refs/merge-requests/123/head", "merge_request_event");
+
+        CountDownLatch lookupEntered = new CountDownLatch(1);
+        CountDownLatch allowLookupToFinish = new CountDownLatch(1);
+        AtomicBoolean nonceStillValid = new AtomicBoolean(true);
+
+        Mockito.when(mrApi.getMergeRequestPipelines(eq("target/project"), eq(123L), anyInt()))
+                .thenAnswer(inv -> {
+                    lookupEntered.countDown();
+                    assertThat(allowLookupToFinish.await(5, TimeUnit.SECONDS), is(true));
+                    return pagerOf(Collections.singletonList(older500));
+                })
+                .thenAnswer(inv -> pagerOf(Arrays.asList(newer505, older500)));
+
+        SCMRevision revision = mrRevision(123L, "target/project", "feature-branch", "source-sha");
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            // 1. Queued callback enters MR lookup for #500 and stalls
+            Future<Boolean> pendingFuture = pool.submit(() -> {
+                CommitStatus pending = new CommitStatus();
+                pending.setName("jenkinsci/mr-head");
+                pending.setTargetUrl("https://jenkins.example/job/project/job/MR-123/");
+                return GitLabPipelineStatusNotifier.sendCommitStatus(
+                        api,
+                        "target/project",
+                        "source-sha",
+                        Constants.CommitBuildState.PENDING,
+                        pending,
+                        revision,
+                        "https://jenkins.example/job/project/job/MR-123/",
+                        nonceStillValid::get);
+            });
+            assertThat(lookupEntered.await(5, TimeUnit.SECONDS), is(true));
+
+            // 2. Build starts (invalidating queued nonce) and enters sendCommitStatus (waits on stream lock)
+            nonceStillValid.set(false);
+            Future<Boolean> runningFuture = pool.submit(() -> {
+                CommitStatus running = new CommitStatus();
+                running.setName("jenkinsci/mr-head");
+                running.setTargetUrl("https://jenkins.example/job/project/job/MR-123/1/display/redirect");
+                return GitLabPipelineStatusNotifier.sendCommitStatus(
+                        api,
+                        "target/project",
+                        "source-sha",
+                        Constants.CommitBuildState.RUNNING,
+                        running,
+                        revision,
+                        "https://jenkins.example/job/project/job/MR-123/",
+                        null);
+            });
+
+            // 3. Unblock stalled lookup: queued callback re-checks nonce before posting and drops without posting #500;
+            //    RUNNING then proceeds to post to #505, and the temporary lock entry is cleaned up immediately.
+            allowLookupToFinish.countDown();
+            assertThat(pendingFuture.get(5, TimeUnit.SECONDS), is(false));
+            assertThat(runningFuture.get(5, TimeUnit.SECONDS), is(true));
+
+            Mockito.verify(commitsApi, Mockito.never())
+                    .addCommitStatus(
+                            Mockito.any(), eq("source-sha"), eq(Constants.CommitBuildState.PENDING), Mockito.any());
+            ArgumentCaptor<CommitStatus> runningCaptor = ArgumentCaptor.forClass(CommitStatus.class);
+            Mockito.verify(commitsApi, Mockito.times(1))
+                    .addCommitStatus(
+                            eq(42L), eq("source-sha"), eq(Constants.CommitBuildState.RUNNING), runningCaptor.capture());
+            assertThat(runningCaptor.getValue().getPipelineId(), is(505L));
+            assertThat(GitLabPipelineStatusNotifier.activeStatusLockCount(), is(0));
+        } finally {
+            pool.shutdownNow();
+        }
     }
 
     private static MergeRequestSCMRevision mrRevision(
