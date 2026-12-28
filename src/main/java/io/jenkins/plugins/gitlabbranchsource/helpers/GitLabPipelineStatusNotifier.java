@@ -31,7 +31,9 @@ import io.jenkins.plugins.gitlabbranchsource.MergeRequestSCMHead;
 import io.jenkins.plugins.gitlabbranchsource.MergeRequestSCMRevision;
 import java.io.File;
 import java.io.IOException;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
@@ -47,7 +49,10 @@ import jenkins.scm.impl.NullSCMSource;
 import org.gitlab4j.api.Constants;
 import org.gitlab4j.api.GitLabApi;
 import org.gitlab4j.api.GitLabApiException;
+import org.gitlab4j.api.Pager;
 import org.gitlab4j.api.models.CommitStatus;
+import org.gitlab4j.api.models.MergeRequest;
+import org.gitlab4j.api.models.Pipeline;
 import org.jenkinsci.plugins.displayurlapi.DisplayURLProvider;
 
 /**
@@ -64,6 +69,12 @@ public class GitLabPipelineStatusNotifier {
     static final String GITLAB_PIPELINE_STATUS_PREFIX = "jenkinsci";
 
     static final String GITLAB_PIPELINE_STATUS_DELIMITER = "/";
+
+    static final String MERGE_REQUEST_EVENT_PIPELINE_SOURCE = "merge_request_event";
+
+    static final String MERGE_REQUEST_REF_PREFIX = "refs/merge-requests/";
+
+    private static final int MR_PIPELINES_PAGE_SIZE = 100;
 
     private static String getRootUrl(Run<?, ?> build) {
         try {
@@ -211,7 +222,7 @@ public class GitLabPipelineStatusNotifier {
     static String getRevisionRef(final SCMRevision revision) {
         final String refName;
         if (revision instanceof MergeRequestSCMRevision) {
-            refName = "refs/merge-requests/" + ((MergeRequestSCMHead) revision.getHead()).getId() + "/head";
+            refName = ((MergeRequestSCMRevision) revision).getOrigin().getHead().getName();
         } else {
             refName = revision.getHead().getName();
         }
@@ -316,8 +327,188 @@ public class GitLabPipelineStatusNotifier {
             CommitStatus status,
             SCMRevision revision)
             throws GitLabApiException {
-        status.setRef(getRevisionRef(revision));
-        gitLabApi.getCommitsApi().addCommitStatus(projectPath, hash, state, status);
+        if (!(revision instanceof MergeRequestSCMRevision)) {
+            status.setRef(getRevisionRef(revision));
+            gitLabApi.getCommitsApi().addCommitStatus(projectPath, hash, state, status);
+            return;
+        }
+        sendMergeRequestCommitStatus(gitLabApi, projectPath, hash, state, status, (MergeRequestSCMRevision) revision);
+    }
+
+    /**
+     * Routes a merge request commit status to an existing MR pipeline for {@code hash} when one
+     * exists, and otherwise falls back to the source project and source branch.
+     *
+     * <p>GitLab only associates pipelines with a merge request when either
+     * {@code source == merge_request_event} for that MR or {@code project == source_project} and
+     * {@code ref == source_branch}. Unconditionally posting to {@code refs/merge-requests/<iid>/head}
+     * when no MR pipeline exists causes GitLab to create an {@code external} pipeline that never
+     * attaches to the MR. Looking up existing MR pipelines first attaches to {@code merge_request_event}
+     * pipelines (in the target or fork project) as well as existing branch pipelines, while falling
+     * back to {@code (sourceProjectId, sourceBranch)} preserves Jenkins-only and no-CI fork flows.
+     *
+     * <p>Note on timing: if {@code PENDING} arrives before GitLab finishes asynchronously creating a
+     * {@code merge_request_event} pipeline, the fallback posts to the source branch; subsequent
+     * {@code RUNNING} and terminal updates pick up the {@code merge_request_event} pipeline once it
+     * exists so {@code MR.head_pipeline} reflects the final Jenkins status.
+     */
+    private static void sendMergeRequestCommitStatus(
+            GitLabApi gitLabApi,
+            String projectPath,
+            String hash,
+            Constants.CommitBuildState state,
+            CommitStatus status,
+            MergeRequestSCMRevision revision)
+            throws GitLabApiException {
+        MergeRequestSCMHead mrHead = (MergeRequestSCMHead) revision.getHead();
+        String sourceBranch = getRevisionRef(revision);
+        Long mrIid = parseMergeRequestIid(mrHead);
+
+        Pipeline matchingPipeline =
+                mrIid != null ? findMatchingMergeRequestPipeline(gitLabApi, projectPath, mrIid, hash) : null;
+
+        MergeRequest mergeRequest = null;
+        if (matchingPipeline == null && mrIid != null) {
+            mergeRequest = getMergeRequest(gitLabApi, projectPath, mrIid);
+            if (mergeRequest != null) {
+                Pipeline headPipeline = mergeRequest.getHeadPipeline();
+                if (isMatchingPipeline(headPipeline, hash)) {
+                    matchingPipeline = headPipeline;
+                }
+            }
+        }
+
+        if (matchingPipeline != null) {
+            Object targetProject = matchingPipeline.getProjectId();
+            if (targetProject == null) {
+                if (isMergeRequestRef(matchingPipeline.getRef())) {
+                    targetProject = projectPath;
+                } else {
+                    if (mergeRequest == null && mrIid != null) {
+                        mergeRequest = getMergeRequest(gitLabApi, projectPath, mrIid);
+                    }
+                    targetProject = resolveFallbackProject(mergeRequest, mrHead, projectPath);
+                }
+            }
+            status.setRef(matchingPipeline.getRef());
+            status.setPipelineId(matchingPipeline.getId());
+            gitLabApi.getCommitsApi().addCommitStatus(targetProject, hash, state, status);
+            return;
+        }
+
+        Object fallbackProject = resolveFallbackProject(mergeRequest, mrHead, projectPath);
+        status.setRef(sourceBranch);
+        status.setPipelineId(null);
+        gitLabApi.getCommitsApi().addCommitStatus(fallbackProject, hash, state, status);
+    }
+
+    private static Long parseMergeRequestIid(MergeRequestSCMHead mrHead) {
+        try {
+            long mrIid = Long.parseLong(mrHead.getId());
+            if (mrIid <= 0) {
+                LOGGER.log(Level.WARNING, "Invalid merge request IID: {0}", mrHead.getId());
+                return null;
+            }
+            return mrIid;
+        } catch (NumberFormatException e) {
+            LOGGER.log(Level.WARNING, "Could not parse merge request IID: " + mrHead.getId(), e);
+            return null;
+        }
+    }
+
+    private static Pipeline findMatchingMergeRequestPipeline(
+            GitLabApi gitLabApi, String projectPath, Long mrIid, String hash) {
+        try {
+            Pager<Pipeline> pager =
+                    gitLabApi.getMergeRequestApi().getMergeRequestPipelines(projectPath, mrIid, MR_PIPELINES_PAGE_SIZE);
+            List<Pipeline> pipelines = (pager != null && pager.hasNext()) ? pager.next() : Collections.emptyList();
+            return selectMergeRequestPipeline(pipelines, hash);
+        } catch (GitLabApiException e) {
+            LOGGER.log(
+                    Level.FINE,
+                    String.format(
+                            "Could not list merge request pipelines for %s!%d; falling back: %s",
+                            projectPath, mrIid, e.getMessage()),
+                    e);
+            return null;
+        }
+    }
+
+    static Pipeline selectMergeRequestPipeline(List<Pipeline> pipelines, String hash) {
+        if (pipelines == null || pipelines.isEmpty() || hash == null) {
+            return null;
+        }
+        Pipeline best = null;
+        boolean bestIsMrEvent = false;
+        for (Pipeline candidate : pipelines) {
+            if (!isMatchingPipeline(candidate, hash)) {
+                continue;
+            }
+            boolean candidateIsMrEvent = isMergeRequestEventPipeline(candidate);
+            if (best == null) {
+                best = candidate;
+                bestIsMrEvent = candidateIsMrEvent;
+                continue;
+            }
+            if (candidateIsMrEvent && !bestIsMrEvent) {
+                best = candidate;
+                bestIsMrEvent = true;
+            } else if (candidateIsMrEvent == bestIsMrEvent && hasHigherId(candidate, best)) {
+                best = candidate;
+            }
+        }
+        return best;
+    }
+
+    private static boolean isMatchingPipeline(Pipeline pipeline, String hash) {
+        return pipeline != null
+                && hash != null
+                && hash.equals(pipeline.getSha())
+                && pipeline.getRef() != null
+                && !pipeline.getRef().isEmpty();
+    }
+
+    private static boolean isMergeRequestEventPipeline(Pipeline pipeline) {
+        if (MERGE_REQUEST_EVENT_PIPELINE_SOURCE.equals(pipeline.getSource())) {
+            return true;
+        }
+        return pipeline.getSource() == null && isMergeRequestRef(pipeline.getRef());
+    }
+
+    private static boolean isMergeRequestRef(String ref) {
+        return ref != null && ref.startsWith(MERGE_REQUEST_REF_PREFIX);
+    }
+
+    private static boolean hasHigherId(Pipeline candidate, Pipeline currentBest) {
+        Long candidateId = candidate.getId();
+        Long bestId = currentBest.getId();
+        if (candidateId == null) {
+            return false;
+        }
+        return bestId == null || candidateId > bestId;
+    }
+
+    private static MergeRequest getMergeRequest(GitLabApi gitLabApi, String projectPath, Long mrIid) {
+        try {
+            return gitLabApi.getMergeRequestApi().getMergeRequest(projectPath, mrIid);
+        } catch (GitLabApiException e) {
+            LOGGER.log(
+                    Level.WARNING,
+                    String.format("Could not fetch merge request %s!%d: %s", projectPath, mrIid, e.getMessage()));
+            return null;
+        }
+    }
+
+    private static Object resolveFallbackProject(
+            MergeRequest mergeRequest, MergeRequestSCMHead mrHead, String projectPath) {
+        if (mergeRequest != null && mergeRequest.getSourceProjectId() != null) {
+            return mergeRequest.getSourceProjectId();
+        }
+        String originProjectPath = mrHead.getOriginProjectPath();
+        if (originProjectPath != null && !originProjectPath.isEmpty()) {
+            return originProjectPath;
+        }
+        return projectPath;
     }
 
     /**
