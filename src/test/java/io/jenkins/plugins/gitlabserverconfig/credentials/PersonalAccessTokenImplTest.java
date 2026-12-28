@@ -5,7 +5,6 @@ import com.cloudbees.plugins.credentials.CredentialsScope;
 import hudson.model.AbstractProject;
 import hudson.tasks.BuildStepDescriptor;
 import hudson.tasks.Builder;
-import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.jvnet.hudson.test.JenkinsRule;
 import org.jvnet.hudson.test.TestExtension;
@@ -15,15 +14,8 @@ import org.kohsuke.stapler.DataBoundConstructor;
 @WithJenkins
 class PersonalAccessTokenImplTest {
 
-    private static JenkinsRule j;
-
-    @BeforeAll
-    static void setUp(JenkinsRule rule) {
-        j = rule;
-    }
-
     @Test
-    void configRoundtrip() throws Exception {
+    void configRoundtrip(JenkinsRule j) throws Exception {
         PersonalAccessTokenImpl expected =
                 new PersonalAccessTokenImpl(CredentialsScope.GLOBAL, "magic-id", "configRoundtrip");
         expected.setToken("sAf_Xasnou47yxoAsC");

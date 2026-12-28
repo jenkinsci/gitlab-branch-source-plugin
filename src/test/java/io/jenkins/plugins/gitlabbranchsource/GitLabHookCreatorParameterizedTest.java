@@ -8,6 +8,7 @@ import static org.hamcrest.core.Is.is;
 import io.jenkins.plugins.gitlabserverconfig.servers.GitLabServer;
 import java.util.Arrays;
 import jenkins.model.JenkinsLocationConfiguration;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -22,6 +23,14 @@ class GitLabHookCreatorParameterizedTest {
     @BeforeAll
     static void setUp(JenkinsRule rule) {
         r = rule;
+    }
+
+    @AfterAll
+    static void tearDown() throws Exception {
+        if (r != null) {
+            r.after();
+            r = null;
+        }
     }
 
     static Object[][] data() {

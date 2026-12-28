@@ -43,6 +43,7 @@ import org.gitlab4j.api.models.Commit;
 import org.gitlab4j.api.models.MergeRequest;
 import org.gitlab4j.api.models.Project;
 import org.gitlab4j.models.Constants.MergeRequestState;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.jvnet.hudson.test.JenkinsRule;
@@ -52,8 +53,20 @@ import org.mockito.MockedStatic;
 @WithJenkins
 class GitLabSCMSourceCancellationTest {
 
+    private static JenkinsRule j;
+
     @BeforeAll
-    static void setUp(JenkinsRule rule) {}
+    static void setUp(JenkinsRule rule) {
+        j = rule;
+    }
+
+    @AfterAll
+    static void tearDown() throws Exception {
+        if (j != null) {
+            j.after();
+            j = null;
+        }
+    }
 
     @Test
     void cancellationSavesOwnerWhenClientCleanupRestoresInterruption() throws Exception {

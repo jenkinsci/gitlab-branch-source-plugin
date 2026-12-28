@@ -51,6 +51,7 @@ import org.gitlab4j.api.models.Project;
 import org.jenkinsci.plugins.workflow.job.WorkflowJob;
 import org.jenkinsci.plugins.workflow.multibranch.SCMBinder;
 import org.jenkinsci.plugins.workflow.multibranch.WorkflowMultiBranchProject;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.jvnet.hudson.test.JenkinsRule;
@@ -69,6 +70,14 @@ class GitLabSCMSourceRealExecutorTest {
     @BeforeAll
     static void setUp(JenkinsRule rule) {
         j = rule;
+    }
+
+    @AfterAll
+    static void tearDown() throws Exception {
+        if (j != null) {
+            j.after();
+            j = null;
+        }
     }
 
     @Test

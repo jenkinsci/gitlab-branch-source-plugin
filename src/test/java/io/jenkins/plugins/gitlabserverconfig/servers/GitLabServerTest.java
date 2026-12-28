@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 
 import java.io.IOException;
 import org.htmlunit.html.HtmlPage;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.jvnet.hudson.test.Issue;
@@ -24,6 +25,14 @@ class GitLabServerTest {
     @BeforeAll
     static void setUp(JenkinsRule rule) {
         j = rule;
+    }
+
+    @AfterAll
+    static void tearDown() throws Exception {
+        if (j != null) {
+            j.after();
+            j = null;
+        }
     }
 
     @Test

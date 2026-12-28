@@ -33,6 +33,7 @@ import org.gitlab4j.api.RepositoryApi;
 import org.gitlab4j.api.models.Branch;
 import org.gitlab4j.api.models.Commit;
 import org.gitlab4j.api.models.Project;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -43,8 +44,20 @@ import org.mockito.MockedStatic;
 @WithJenkins
 class GitLabSCMSourceRetrievalTest {
 
+    private static JenkinsRule j;
+
     @BeforeAll
-    static void setUp(JenkinsRule rule) {}
+    static void setUp(JenkinsRule rule) {
+        j = rule;
+    }
+
+    @AfterAll
+    static void tearDown() throws Exception {
+        if (j != null) {
+            j.after();
+            j = null;
+        }
+    }
 
     static Object[][] retrievals() {
         return new Object[][] {

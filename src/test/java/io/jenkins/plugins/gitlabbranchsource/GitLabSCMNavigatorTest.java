@@ -18,6 +18,7 @@ import org.gitlab4j.api.GitLabApiException;
 import org.gitlab4j.api.GroupApi;
 import org.gitlab4j.api.models.Group;
 import org.jenkinsci.plugins.workflow.multibranch.WorkflowMultiBranchProject;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -45,6 +46,14 @@ class GitLabSCMNavigatorTest {
     @BeforeAll
     static void setUp(JenkinsRule rule) {
         j = rule;
+    }
+
+    @AfterAll
+    static void tearDownJenkins() throws Exception {
+        if (j != null) {
+            j.after();
+            j = null;
+        }
     }
 
     @BeforeEach

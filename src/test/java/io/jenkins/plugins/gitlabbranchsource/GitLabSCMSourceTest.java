@@ -62,6 +62,7 @@ import org.gitlab4j.api.models.MergeRequest;
 import org.gitlab4j.api.models.Project;
 import org.gitlab4j.models.Constants.MergeRequestState;
 import org.jenkinsci.plugins.workflow.multibranch.WorkflowMultiBranchProject;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -91,6 +92,14 @@ class GitLabSCMSourceTest {
     @BeforeAll
     static void setUp(JenkinsRule rule) {
         j = rule;
+    }
+
+    @AfterAll
+    static void tearDownJenkins() throws Exception {
+        if (j != null) {
+            j.after();
+            j = null;
+        }
     }
 
     private MockedStatic<GitLabHelper> utilities;

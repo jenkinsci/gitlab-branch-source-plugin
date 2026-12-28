@@ -31,6 +31,7 @@ import org.gitlab4j.api.models.Project;
 import org.gitlab4j.api.models.SharedGroup;
 import org.gitlab4j.api.webhook.EventProject;
 import org.gitlab4j.api.webhook.PushEvent;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -43,13 +44,25 @@ class GitLabSCMNavigatorEventTest {
 
     private static final String KNOWN = "grp/sub/proj";
 
+    private static JenkinsRule j;
+
     private GitLabApi api;
     private GroupApi groupApi;
     private ProjectApi projectApi;
     private GitLabSCMNavigator navigator;
 
     @BeforeAll
-    static void setUpJenkins(JenkinsRule rule) {}
+    static void setUpJenkins(JenkinsRule rule) {
+        j = rule;
+    }
+
+    @AfterAll
+    static void tearDownJenkins() throws Exception {
+        if (j != null) {
+            j.after();
+            j = null;
+        }
+    }
 
     @BeforeEach
     void setUp() throws Exception {
