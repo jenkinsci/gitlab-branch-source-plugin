@@ -11,12 +11,13 @@ import static io.jenkins.plugins.gitlabbranchsource.helpers.GitLabHelper.splitPa
 import static io.jenkins.plugins.gitlabbranchsource.helpers.GitLabHelper.tagUriTemplate;
 import static io.jenkins.plugins.gitlabbranchsource.helpers.GitLabIcons.ICON_GITLAB;
 
+import com.cloudbees.plugins.credentials.CredentialsMatcher;
 import com.cloudbees.plugins.credentials.CredentialsMatchers;
 import com.cloudbees.plugins.credentials.CredentialsProvider;
 import com.cloudbees.plugins.credentials.common.StandardCredentials;
 import com.cloudbees.plugins.credentials.common.StandardListBoxModel;
 import com.cloudbees.plugins.credentials.common.StandardUsernameCredentials;
-import com.cloudbees.plugins.credentials.domains.URIRequirementBuilder;
+import com.cloudbees.plugins.credentials.domains.DomainRequirement;
 import edu.umd.cs.findbugs.annotations.NonNull;
 import edu.umd.cs.findbugs.annotations.Nullable;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
@@ -118,6 +119,7 @@ import org.kohsuke.stapler.AncestorInPath;
 import org.kohsuke.stapler.DataBoundConstructor;
 import org.kohsuke.stapler.DataBoundSetter;
 import org.kohsuke.stapler.QueryParameter;
+import org.kohsuke.stapler.verb.POST;
 import org.springframework.security.core.Authentication;
 
 public class GitLabSCMSource extends AbstractGitSCMSource {
@@ -1310,11 +1312,13 @@ public class GitLabSCMSource extends AbstractGitSCMSource {
             return GitLabServers.get().getServerItems();
         }
 
+        @POST
         public FormValidation doCheckCredentialsId(
-                @AncestorInPath SCMSourceOwner context, @QueryParameter String serverName, @QueryParameter String value)
-                throws IOException, InterruptedException {
+                @AncestorInPath SCMSourceOwner context,
+                @QueryParameter String serverName,
+                @QueryParameter String value) {
             if (context == null) {
-                if (Jenkins.get().hasPermission(Jenkins.ADMINISTER)) {
+                if (!Jenkins.get().hasPermission(Jenkins.MANAGE)) {
                     return FormValidation.ok();
                 }
             } else {
@@ -1323,23 +1327,34 @@ public class GitLabSCMSource extends AbstractGitSCMSource {
                     return FormValidation.ok();
                 }
             }
+            if (StringUtils.isBlank(serverName)) {
+                return FormValidation.ok();
+            }
             GitLabServer server = GitLabServers.get().findServer(serverName);
             if (server == null) {
                 return FormValidation.ok();
             }
             if (StringUtils.isBlank(value)) {
-                return FormValidation.warning("Credentials are recommended");
+                return FormValidation.warning(Messages.GitLabSCMSource_credentialsRecommended());
             }
-            if (CredentialsProvider.listCredentialsInItem(
+            List<DomainRequirement> domainRequirements =
+                    fromUri(server.getServerUrl()).build();
+            CredentialsMatcher matcher = CredentialsMatchers.allOf(
+                    CredentialsMatchers.withId(value),
+                    CredentialsMatchers.anyOf(GitClient.CREDENTIALS_MATCHER, GitLabServer.CREDENTIALS_MATCHER));
+            ListBoxModel credentials = context == null
+                    ? CredentialsProvider.listCredentialsInItemGroup(
+                            StandardCredentials.class, Jenkins.get(), ACL.SYSTEM2, domainRequirements, matcher)
+                    : CredentialsProvider.listCredentialsInItem(
                             StandardCredentials.class,
                             context,
                             context instanceof Queue.Task
                                     ? ((Queue.Task) context).getDefaultAuthentication2()
                                     : ACL.SYSTEM2,
-                            URIRequirementBuilder.fromUri(serverName).build(),
-                            GitLabServer.CREDENTIALS_MATCHER)
-                    .isEmpty()) {
-                return FormValidation.error(Messages.GitLabSCMNavigator_selectedCredentialsMissing());
+                            domainRequirements,
+                            matcher);
+            if (credentials.isEmpty()) {
+                return FormValidation.error(Messages.GitLabSCMSource_selectedCredentialsMissing());
             }
             return FormValidation.ok();
         }
