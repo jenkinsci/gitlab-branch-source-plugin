@@ -6,8 +6,11 @@ import edu.umd.cs.findbugs.annotations.CheckForNull;
 import edu.umd.cs.findbugs.annotations.NonNull;
 import hudson.Extension;
 import hudson.ExtensionList;
+import hudson.init.InitMilestone;
+import hudson.init.Initializer;
 import hudson.model.Descriptor;
 import hudson.model.PersistentDescriptor;
+import hudson.security.Permission;
 import hudson.util.ListBoxModel;
 import io.jenkins.plugins.gitlabserverconfig.servers.helpers.GitLabPersonalAccessTokenCreator;
 import java.util.ArrayList;
@@ -21,7 +24,7 @@ import java.util.logging.Logger;
 import java.util.stream.Collectors;
 import jenkins.model.GlobalConfiguration;
 import jenkins.model.Jenkins;
-import org.apache.commons.lang.StringUtils;
+import org.apache.commons.lang3.StringUtils;
 
 /**
  * Represents the global configuration of GitLab servers.
@@ -37,6 +40,12 @@ public class GitLabServers extends GlobalConfiguration implements PersistentDesc
      * be one entry for each {@link GitLabServer#getServerUrl()}.
      */
     private List<GitLabServer> servers;
+
+    @NonNull
+    @Override
+    public Permission getRequiredGlobalConfigPagePermission() {
+        return Jenkins.MANAGE;
+    }
 
     /**
      * Gets the {@link GitLabServers} singleton.
@@ -96,7 +105,7 @@ public class GitLabServers extends GlobalConfiguration implements PersistentDesc
      * @param servers the list of endpoints.
      */
     public void setServers(@CheckForNull List<? extends GitLabServer> servers) {
-        Jenkins.get().checkPermission(Jenkins.ADMINISTER);
+        Jenkins.get().checkPermission(Jenkins.MANAGE);
         this.servers = fixNull(servers).stream()
                 .filter(distinctByKey(GitLabServer::getName))
                 .collect(Collectors.toList());
@@ -188,5 +197,17 @@ public class GitLabServers extends GlobalConfiguration implements PersistentDesc
                 .filter(server -> server.getName().equals(serverName))
                 .findAny()
                 .orElse(null);
+    }
+
+    @Initializer(after = InitMilestone.EXTENSIONS_AUGMENTED)
+    public static void migrateWebhookSecretsToCredentials() {
+        boolean modified = false;
+        var servers = GitLabServers.get();
+        for (GitLabServer server : servers.getServers()) {
+            modified |= server.migrateWebhookSecretCredentials();
+        }
+        if (modified) {
+            servers.save();
+        }
     }
 }

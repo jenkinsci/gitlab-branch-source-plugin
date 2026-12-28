@@ -1,11 +1,17 @@
 package io.jenkins.plugins.gitlabbranchsource.helpers;
 
+import static com.cloudbees.plugins.credentials.domains.URIRequirementBuilder.fromUri;
+
+import com.cloudbees.plugins.credentials.CredentialsProvider;
 import com.cloudbees.plugins.credentials.common.StandardCredentials;
 import com.damnhandy.uri.template.UriTemplate;
 import com.damnhandy.uri.template.UriTemplateBuilder;
 import com.damnhandy.uri.template.impl.Operator;
 import hudson.ProxyConfiguration;
+import hudson.model.Item;
+import hudson.model.ItemGroup;
 import hudson.security.AccessControlled;
+import io.jenkins.plugins.gitlabserverconfig.credentials.GroupAccessToken;
 import io.jenkins.plugins.gitlabserverconfig.credentials.PersonalAccessToken;
 import io.jenkins.plugins.gitlabserverconfig.servers.GitLabServer;
 import io.jenkins.plugins.gitlabserverconfig.servers.GitLabServers;
@@ -15,6 +21,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.regex.Pattern;
 import jenkins.model.Jenkins;
+import org.apache.commons.lang3.StringUtils;
 import org.eclipse.jgit.annotations.NonNull;
 import org.gitlab4j.api.GitLabApi;
 import org.gitlab4j.api.ProxyClientConfig;
@@ -22,10 +29,14 @@ import org.jenkinsci.plugins.plaincredentials.StringCredentials;
 
 public class GitLabHelper {
 
-    public static GitLabApi apiBuilder(AccessControlled context, String serverName) {
+    public static GitLabApi apiBuilder(AccessControlled context, String serverName, String credentialsId) {
+        return apiBuilder(context, serverName, getCredential(credentialsId, serverName, context));
+    }
+
+    public static GitLabApi apiBuilder(AccessControlled context, String serverName, StandardCredentials credential) {
         GitLabServer server = GitLabServers.get().findServer(serverName);
         if (server != null) {
-            StandardCredentials credentials = server.getCredentials(context);
+            StandardCredentials credentials = credential != null ? credential : server.getCredentials(context);
             String serverUrl = server.getServerUrl();
             String privateToken = getPrivateTokenAsPlainText(credentials);
             if (privateToken.equals(GitLabServer.EMPTY_TOKEN)) {
@@ -106,6 +117,9 @@ public class GitLabHelper {
             if (credentials instanceof PersonalAccessToken) {
                 privateToken = ((PersonalAccessToken) credentials).getToken().getPlainText();
             }
+            if (credentials instanceof GroupAccessToken) {
+                privateToken = ((GroupAccessToken) credentials).getToken().getPlainText();
+            }
             if (credentials instanceof StringCredentials) {
                 privateToken = ((StringCredentials) credentials).getSecret().getPlainText();
             }
@@ -147,5 +161,35 @@ public class GitLabHelper {
 
     public static String[] splitPath(String path) {
         return path.split(Operator.PATH.getSeparator());
+    }
+
+    public static StandardCredentials getCredential(String credentialsId, String serverName, AccessControlled context) {
+        if (StringUtils.isNotBlank(credentialsId)) {
+            StandardCredentials c = null;
+            if (context instanceof ItemGroup<?> g) {
+                c = CredentialsProvider.findCredentialByIdInItemGroup(
+                        credentialsId,
+                        StandardCredentials.class,
+                        g,
+                        null,
+                        fromUri(StringUtils.defaultIfBlank(
+                                        getServerUrlFromName(serverName), GitLabServer.GITLAB_SERVER_URL))
+                                .build());
+            } else if (context instanceof Item i) {
+                c = CredentialsProvider.findCredentialByIdInItem(
+                        credentialsId,
+                        StandardCredentials.class,
+                        i,
+                        null,
+                        fromUri(StringUtils.defaultIfBlank(
+                                        getServerUrlFromName(serverName), GitLabServer.GITLAB_SERVER_URL))
+                                .build());
+            }
+            if (c != null && GitLabServer.CREDENTIALS_MATCHER.matches(c)) {
+                return c;
+            }
+        }
+
+        return null;
     }
 }
