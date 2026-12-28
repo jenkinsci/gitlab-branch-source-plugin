@@ -31,10 +31,14 @@ import io.jenkins.plugins.gitlabbranchsource.MergeRequestSCMHead;
 import io.jenkins.plugins.gitlabbranchsource.MergeRequestSCMRevision;
 import java.io.File;
 import java.io.IOException;
-import java.util.Collections;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -75,6 +79,29 @@ public class GitLabPipelineStatusNotifier {
     static final String MERGE_REQUEST_REF_PREFIX = "refs/merge-requests/";
 
     private static final int MR_PIPELINES_PAGE_SIZE = 100;
+
+    private static final int MAX_TRACKED_MR_STATUS_KEYS = 1000;
+
+    /**
+     * Tracks nonterminal ({@code PENDING}/{@code RUNNING}) commit status destinations per
+     * {@code (projectPath, mrIid, hash, statusName)} so that if subsequent notifications route to a
+     * different pipeline (for example, a {@code merge_request_event} pipeline appears after an early
+     * fallback {@code PENDING}, or a newer pipeline is triggered for the same SHA), previously posted
+     * nonterminal statuses are resolved instead of staying pending/running indefinitely.
+     */
+    private static final Map<MergeRequestStatusKey, Set<PostedStatusTarget>> ACTIVE_MR_STATUS_TARGETS =
+            new LinkedHashMap<MergeRequestStatusKey, Set<PostedStatusTarget>>(16, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<MergeRequestStatusKey, Set<PostedStatusTarget>> eldest) {
+                    return size() > MAX_TRACKED_MR_STATUS_KEYS;
+                }
+            };
+
+    static void clearTrackedMergeRequestStatuses() {
+        synchronized (ACTIVE_MR_STATUS_TARGETS) {
+            ACTIVE_MR_STATUS_TARGETS.clear();
+        }
+    }
 
     private static String getRootUrl(Run<?, ?> build) {
         try {
@@ -347,10 +374,11 @@ public class GitLabPipelineStatusNotifier {
      * pipelines (in the target or fork project) as well as existing branch pipelines, while falling
      * back to {@code (sourceProjectId, sourceBranch)} preserves Jenkins-only and no-CI fork flows.
      *
-     * <p>Note on timing: if {@code PENDING} arrives before GitLab finishes asynchronously creating a
-     * {@code merge_request_event} pipeline, the fallback posts to the source branch; subsequent
-     * {@code RUNNING} and terminal updates pick up the {@code merge_request_event} pipeline once it
-     * exists so {@code MR.head_pipeline} reflects the final Jenkins status.
+     * <p>If a previous nonterminal status ({@code PENDING}/{@code RUNNING}) was posted to a different
+     * pipeline for the same MR, SHA, and status name (for example, an early fallback {@code PENDING}
+     * before GitLab finished creating the {@code merge_request_event} pipeline, or a newer pipeline
+     * created for the same SHA), the superseded destination is canceled on nonterminal switches and
+     * given the terminal state on completion so it is not left pending or running indefinitely.
      */
     private static void sendMergeRequestCommitStatus(
             GitLabApi gitLabApi,
@@ -378,8 +406,9 @@ public class GitLabPipelineStatusNotifier {
             }
         }
 
+        Object targetProject;
         if (matchingPipeline != null) {
-            Object targetProject = matchingPipeline.getProjectId();
+            targetProject = matchingPipeline.getProjectId();
             if (targetProject == null) {
                 if (isMergeRequestRef(matchingPipeline.getRef())) {
                     targetProject = projectPath;
@@ -392,14 +421,107 @@ public class GitLabPipelineStatusNotifier {
             }
             status.setRef(matchingPipeline.getRef());
             status.setPipelineId(matchingPipeline.getId());
-            gitLabApi.getCommitsApi().addCommitStatus(targetProject, hash, state, status);
+        } else {
+            targetProject = resolveFallbackProject(mergeRequest, mrHead, projectPath);
+            status.setRef(sourceBranch);
+            status.setPipelineId(null);
+        }
+
+        CommitStatus created = gitLabApi.getCommitsApi().addCommitStatus(targetProject, hash, state, status);
+        Long postedPipelineId =
+                (created != null && created.getPipelineId() != null) ? created.getPipelineId() : status.getPipelineId();
+        PostedStatusTarget currentTarget = new PostedStatusTarget(targetProject, status.getRef(), postedPipelineId);
+        reconcileTrackedMergeRequestStatus(
+                gitLabApi,
+                new MergeRequestStatusKey(projectPath, mrIid, hash, status.getName()),
+                hash,
+                state,
+                status,
+                currentTarget);
+    }
+
+    private static boolean isNonTerminalState(Constants.CommitBuildState state) {
+        return state == Constants.CommitBuildState.PENDING || state == Constants.CommitBuildState.RUNNING;
+    }
+
+    private static void reconcileTrackedMergeRequestStatus(
+            GitLabApi gitLabApi,
+            MergeRequestStatusKey key,
+            String hash,
+            Constants.CommitBuildState state,
+            CommitStatus status,
+            PostedStatusTarget currentTarget) {
+        List<PostedStatusTarget> supersededTargets = new ArrayList<>();
+        boolean nonTerminal = isNonTerminalState(state);
+
+        synchronized (ACTIVE_MR_STATUS_TARGETS) {
+            if (nonTerminal) {
+                Set<PostedStatusTarget> tracked =
+                        ACTIVE_MR_STATUS_TARGETS.computeIfAbsent(key, k -> new LinkedHashSet<>());
+                for (PostedStatusTarget prev : tracked) {
+                    if (!prev.sameDestination(currentTarget)) {
+                        supersededTargets.add(prev);
+                    }
+                }
+                tracked.add(currentTarget);
+            } else {
+                Set<PostedStatusTarget> tracked = ACTIVE_MR_STATUS_TARGETS.remove(key);
+                if (tracked != null) {
+                    for (PostedStatusTarget prev : tracked) {
+                        if (!prev.sameDestination(currentTarget)) {
+                            supersededTargets.add(prev);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (supersededTargets.isEmpty()) {
             return;
         }
 
-        Object fallbackProject = resolveFallbackProject(mergeRequest, mrHead, projectPath);
-        status.setRef(sourceBranch);
-        status.setPipelineId(null);
-        gitLabApi.getCommitsApi().addCommitStatus(fallbackProject, hash, state, status);
+        Constants.CommitBuildState reconcileState = nonTerminal ? Constants.CommitBuildState.CANCELED : state;
+        for (PostedStatusTarget prev : supersededTargets) {
+            CommitStatus reconcileStatus = copyStatusForTarget(status, prev, reconcileState);
+            boolean resolved = false;
+            try {
+                gitLabApi.getCommitsApi().addCommitStatus(prev.projectIdOrPath, hash, reconcileState, reconcileStatus);
+                resolved = true;
+            } catch (GitLabApiException e) {
+                String msg = e.getMessage();
+                if (e.getHttpStatus() == 404 || (msg != null && msg.contains("Cannot transition status"))) {
+                    resolved = true;
+                }
+                LOGGER.log(
+                        Level.FINE,
+                        String.format(
+                                "Could not update superseded MR commit status on project %s ref %s pipeline %s: %s",
+                                prev.projectIdOrPath, prev.ref, prev.pipelineId, msg),
+                        e);
+            }
+            if (nonTerminal && resolved) {
+                synchronized (ACTIVE_MR_STATUS_TARGETS) {
+                    Set<PostedStatusTarget> tracked = ACTIVE_MR_STATUS_TARGETS.get(key);
+                    if (tracked != null) {
+                        tracked.remove(prev);
+                    }
+                }
+            }
+        }
+    }
+
+    private static CommitStatus copyStatusForTarget(
+            CommitStatus original, PostedStatusTarget target, Constants.CommitBuildState state) {
+        CommitStatus copy = new CommitStatus();
+        copy.setName(original.getName());
+        copy.setTargetUrl(original.getTargetUrl());
+        copy.setDescription(original.getDescription());
+        copy.setCoverage(original.getCoverage());
+        copy.setAllowFailure(original.isAllowFailure());
+        copy.setStatus(state.name());
+        copy.setRef(target.ref);
+        copy.setPipelineId(target.pipelineId);
+        return copy;
     }
 
     private static Long parseMergeRequestIid(MergeRequestSCMHead mrHead) {
@@ -418,11 +540,20 @@ public class GitLabPipelineStatusNotifier {
 
     private static Pipeline findMatchingMergeRequestPipeline(
             GitLabApi gitLabApi, String projectPath, Long mrIid, String hash) {
+        Pipeline best = null;
         try {
             Pager<Pipeline> pager =
                     gitLabApi.getMergeRequestApi().getMergeRequestPipelines(projectPath, mrIid, MR_PIPELINES_PAGE_SIZE);
-            List<Pipeline> pipelines = (pager != null && pager.hasNext()) ? pager.next() : Collections.emptyList();
-            return selectMergeRequestPipeline(pipelines, hash);
+            if (pager == null) {
+                return null;
+            }
+            while (pager.hasNext()) {
+                Pipeline pageBest = selectMergeRequestPipeline(pager.next(), hash);
+                if (pageBest != null) {
+                    best = selectBetterPipeline(best, pageBest);
+                }
+            }
+            return best;
         } catch (GitLabApiException e) {
             LOGGER.log(
                     Level.FINE,
@@ -430,7 +561,18 @@ public class GitLabPipelineStatusNotifier {
                             "Could not list merge request pipelines for %s!%d; falling back: %s",
                             projectPath, mrIid, e.getMessage()),
                     e);
-            return null;
+            return best;
+        } catch (RuntimeException e) {
+            if (e.getCause() instanceof GitLabApiException || e.getCause() instanceof IOException) {
+                LOGGER.log(
+                        Level.FINE,
+                        String.format(
+                                "Could not fetch next page of merge request pipelines for %s!%d; falling back: %s",
+                                projectPath, mrIid, e.getCause().getMessage()),
+                        e);
+                return best;
+            }
+            throw e;
         }
     }
 
@@ -439,25 +581,100 @@ public class GitLabPipelineStatusNotifier {
             return null;
         }
         Pipeline best = null;
-        boolean bestIsMrEvent = false;
         for (Pipeline candidate : pipelines) {
             if (!isMatchingPipeline(candidate, hash)) {
                 continue;
             }
-            boolean candidateIsMrEvent = isMergeRequestEventPipeline(candidate);
-            if (best == null) {
-                best = candidate;
-                bestIsMrEvent = candidateIsMrEvent;
-                continue;
-            }
-            if (candidateIsMrEvent && !bestIsMrEvent) {
-                best = candidate;
-                bestIsMrEvent = true;
-            } else if (candidateIsMrEvent == bestIsMrEvent && hasHigherId(candidate, best)) {
-                best = candidate;
-            }
+            best = selectBetterPipeline(best, candidate);
         }
         return best;
+    }
+
+    private static Pipeline selectBetterPipeline(Pipeline currentBest, Pipeline candidate) {
+        if (currentBest == null) {
+            return candidate;
+        }
+        boolean bestIsMrEvent = isMergeRequestEventPipeline(currentBest);
+        boolean candidateIsMrEvent = isMergeRequestEventPipeline(candidate);
+        if (candidateIsMrEvent && !bestIsMrEvent) {
+            return candidate;
+        }
+        if (candidateIsMrEvent == bestIsMrEvent && hasHigherId(candidate, currentBest)) {
+            return candidate;
+        }
+        return currentBest;
+    }
+
+    private static final class MergeRequestStatusKey {
+        private final String projectPath;
+        private final Long mrIid;
+        private final String hash;
+        private final String statusName;
+
+        private MergeRequestStatusKey(String projectPath, Long mrIid, String hash, String statusName) {
+            this.projectPath = projectPath;
+            this.mrIid = mrIid;
+            this.hash = hash;
+            this.statusName = statusName;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (!(o instanceof MergeRequestStatusKey)) {
+                return false;
+            }
+            MergeRequestStatusKey that = (MergeRequestStatusKey) o;
+            return Objects.equals(projectPath, that.projectPath)
+                    && Objects.equals(mrIid, that.mrIid)
+                    && Objects.equals(hash, that.hash)
+                    && Objects.equals(statusName, that.statusName);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(projectPath, mrIid, hash, statusName);
+        }
+    }
+
+    private static final class PostedStatusTarget {
+        private final Object projectIdOrPath;
+        private final String ref;
+        private final Long pipelineId;
+
+        private PostedStatusTarget(Object projectIdOrPath, String ref, Long pipelineId) {
+            this.projectIdOrPath = projectIdOrPath;
+            this.ref = ref;
+            this.pipelineId = pipelineId;
+        }
+
+        private boolean sameDestination(PostedStatusTarget other) {
+            if (this.pipelineId != null && other.pipelineId != null) {
+                return this.pipelineId.equals(other.pipelineId);
+            }
+            return Objects.equals(this.projectIdOrPath, other.projectIdOrPath) && Objects.equals(this.ref, other.ref);
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (!(o instanceof PostedStatusTarget)) {
+                return false;
+            }
+            PostedStatusTarget that = (PostedStatusTarget) o;
+            return Objects.equals(projectIdOrPath, that.projectIdOrPath)
+                    && Objects.equals(ref, that.ref)
+                    && Objects.equals(pipelineId, that.pipelineId);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(projectIdOrPath, ref, pipelineId);
+        }
     }
 
     private static boolean isMatchingPipeline(Pipeline pipeline, String hash) {
