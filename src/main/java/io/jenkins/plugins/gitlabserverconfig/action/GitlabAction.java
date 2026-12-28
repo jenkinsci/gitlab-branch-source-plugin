@@ -12,7 +12,7 @@ import jenkins.model.Jenkins;
 import jenkins.scm.api.SCMSourceOwner;
 import net.sf.json.JSONArray;
 import net.sf.json.JSONObject;
-import org.apache.commons.lang.StringUtils;
+import org.apache.commons.lang3.StringUtils;
 import org.gitlab4j.api.GitLabApi;
 import org.gitlab4j.api.GitLabApiException;
 import org.gitlab4j.api.models.Project;
@@ -51,7 +51,10 @@ public class GitlabAction implements RootAction {
 
     @RequirePOST
     public HttpResponse doProjectList(
-            @AncestorInPath SCMSourceOwner context, @QueryParameter String server, @QueryParameter String owner) {
+            @AncestorInPath SCMSourceOwner context,
+            @QueryParameter String server,
+            @QueryParameter String credentialsId,
+            @QueryParameter String owner) {
         if (!Jenkins.get().hasPermission(Jenkins.MANAGE)) {
             return HttpResponses.errorJSON("no permission to get Gitlab server list");
         }
@@ -62,7 +65,7 @@ public class GitlabAction implements RootAction {
 
         JSONArray servers = new JSONArray();
 
-        GitLabApi gitLabApi = GitLabHelper.apiBuilder(context, server);
+        GitLabApi gitLabApi = GitLabHelper.apiBuilder(context, server, credentialsId);
         try {
             for (Project project :
                     gitLabApi.getProjectApi().getUserProjects(owner, new ProjectFilter().withOwned(true))) {

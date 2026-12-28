@@ -5,7 +5,6 @@ import com.cloudbees.plugins.credentials.CredentialsScope;
 import hudson.model.AbstractProject;
 import hudson.tasks.BuildStepDescriptor;
 import hudson.tasks.Builder;
-import org.jetbrains.annotations.NotNull;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.jvnet.hudson.test.JenkinsRule;
@@ -25,8 +24,9 @@ class PersonalAccessTokenImplTest {
 
     @Test
     void configRoundtrip() throws Exception {
-        PersonalAccessTokenImpl expected = new PersonalAccessTokenImpl(
-                CredentialsScope.GLOBAL, "magic-id", "configRoundtrip", "sAf_Xasnou47yxoAsC");
+        PersonalAccessTokenImpl expected =
+                new PersonalAccessTokenImpl(CredentialsScope.GLOBAL, "magic-id", "configRoundtrip");
+        expected.setToken("sAf_Xasnou47yxoAsC");
         CredentialsBuilder builder = new CredentialsBuilder(expected);
         j.configRoundtrip(builder);
         j.assertEqualDataBoundBeans(expected, builder.credentials);
@@ -48,7 +48,7 @@ class PersonalAccessTokenImplTest {
         public static class DescriptorImpl extends BuildStepDescriptor<Builder> {
 
             @Override
-            public @NotNull String getDisplayName() {
+            public String getDisplayName() {
                 return "CredentialsBuilder";
             }
 

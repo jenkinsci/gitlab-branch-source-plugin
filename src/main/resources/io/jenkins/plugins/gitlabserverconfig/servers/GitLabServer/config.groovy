@@ -3,7 +3,7 @@ package io.jenkins.plugins.gitlabserverconfig.servers.GitLabServer
 import io.jenkins.plugins.gitlabserverconfig.servers.GitLabServer
 import lib.CredentialsTagLib
 import lib.FormTagLib
-import org.apache.commons.lang.RandomStringUtils;
+import org.apache.commons.lang3.RandomStringUtils;
 
 def f = namespace(FormTagLib)
 def c = namespace(CredentialsTagLib)
@@ -42,6 +42,9 @@ f.advanced() {
     }
     f.entry(title: _("Web Hook trigger delay"), field: "hookTriggerDelay", "description": "Delay in seconds to be used for GitLab Web Hook build triggers (defaults to GitLab cache timeout)") {
         f.textbox()
+    }
+    f.entry(title: _("Skip SSL verification for hooks"), field: "skipHookSslVerification", "description": "Create hooks that do not verify the SSL certificate of Jenkins") {
+        f.checkbox(title: _("Skip SSL verification for hooks"))
     }
 }
 

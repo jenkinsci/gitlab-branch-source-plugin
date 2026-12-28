@@ -1,20 +1,25 @@
 package io.jenkins.plugins.gitlabbranchsource.helpers;
 
-import static org.apache.commons.lang.StringUtils.defaultIfBlank;
+import static org.apache.commons.lang3.StringUtils.defaultIfBlank;
 
 import edu.umd.cs.findbugs.annotations.NonNull;
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import hudson.model.Action;
-import jenkins.model.Jenkins;
-import org.apache.commons.jelly.JellyContext;
-import org.jenkins.ui.icon.Icon;
-import org.jenkins.ui.icon.IconSet;
+import java.util.Map;
 import org.jenkins.ui.icon.IconSpec;
-import org.kohsuke.stapler.Stapler;
 
 /**
  * Link to GitLab
  */
 public class GitLabLink implements Action, IconSpec {
+
+    private static final Map<String, String> LEGACY_ICON_CLASS_NAMES = Map.of(
+            "gitlab-project", GitLabIcons.ICON_PROJECT,
+            "gitlab-branch", GitLabIcons.ICON_BRANCH,
+            "gitlab-logo", GitLabIcons.ICON_GITLAB,
+            "gitlab-commit", GitLabIcons.ICON_COMMIT,
+            "gitlab-mr", GitLabIcons.ICON_MR,
+            "gitlab-tag", GitLabIcons.ICON_TAG);
 
     /**
      * The icon class name to use.
@@ -31,39 +36,55 @@ public class GitLabLink implements Action, IconSpec {
     private String displayName;
 
     public GitLabLink(@NonNull String iconClassName, @NonNull String url) {
-        this.iconClassName = iconClassName;
-        this.url = url;
-        this.displayName = "";
+        this(iconClassName, url, "");
     }
 
     public GitLabLink(@NonNull String iconClassName, @NonNull String url, String displayName) {
-        this.iconClassName = iconClassName;
+        this.iconClassName = normalizeIconClassName(iconClassName);
         this.url = url;
         this.displayName = displayName;
     }
 
+    @NonNull
+    private static String normalizeIconClassName(@NonNull String iconClassName) {
+        return LEGACY_ICON_CLASS_NAMES.getOrDefault(iconClassName, iconClassName);
+    }
+
+    @SuppressFBWarnings(
+            value = "RCN_REDUNDANT_NULLCHECK_OF_NONNULL_VALUE",
+            justification = "Field may be null during XStream deserialization")
+    private Object readResolve() {
+        if (iconClassName != null) {
+            String normalized = normalizeIconClassName(iconClassName);
+            if (!normalized.equals(iconClassName)) {
+                return new GitLabLink(normalized, url, displayName);
+            }
+        }
+        return this;
+    }
+
     public static GitLabLink toGroup(String url) {
-        return new GitLabLink("gitlab-logo", url, "Group");
+        return new GitLabLink(GitLabIcons.ICON_GITLAB, url, "Group");
     }
 
     public static GitLabLink toProject(String url) {
-        return new GitLabLink("gitlab-project", url, "Project");
+        return new GitLabLink(GitLabIcons.ICON_PROJECT, url, "Project");
     }
 
     public static GitLabLink toBranch(String url) {
-        return new GitLabLink("gitlab-branch", url, "Branch");
+        return new GitLabLink(GitLabIcons.ICON_BRANCH, url, "Branch");
     }
 
     public static GitLabLink toMergeRequest(String url) {
-        return new GitLabLink("gitlab-mr", url, "Merge Request");
+        return new GitLabLink(GitLabIcons.ICON_MR, url, "Merge Request");
     }
 
     public static GitLabLink toTag(String url) {
-        return new GitLabLink("gitlab-tag", url, "Tag");
+        return new GitLabLink(GitLabIcons.ICON_TAG, url, "Tag");
     }
 
     public static GitLabLink toCommit(String url) {
-        return new GitLabLink("gitlab-commit", url, "Commit");
+        return new GitLabLink(GitLabIcons.ICON_COMMIT, url, "Commit");
     }
 
     @NonNull
@@ -74,18 +95,13 @@ public class GitLabLink implements Action, IconSpec {
     @NonNull
     @Override
     public String getIconClassName() {
-        return iconClassName;
+        return normalizeIconClassName(iconClassName);
     }
 
     @Override
     public String getIconFileName() {
-        String iconClassName = getIconClassName();
-        Icon icon = IconSet.icons.getIconByClassSpec(iconClassName + " icon-md");
-        if (icon != null) {
-            JellyContext ctx = new JellyContext();
-            ctx.setVariable("resURL", Stapler.getCurrentRequest2().getContextPath() + Jenkins.RESOURCE_PATH);
-            return icon.getQualifiedUrl(ctx);
-        }
+        // the icon is rendered from getIconClassName() as a themable Jenkins Symbol, no file-based fallback
+        // needed
         return null;
     }
 
@@ -105,7 +121,7 @@ public class GitLabLink implements Action, IconSpec {
 
     @Override
     public int hashCode() {
-        int result = iconClassName.hashCode();
+        int result = normalizeIconClassName(iconClassName).hashCode();
         result = 31 * result + url.hashCode();
         return result;
     }
@@ -121,7 +137,7 @@ public class GitLabLink implements Action, IconSpec {
 
         GitLabLink that = (GitLabLink) o;
 
-        if (!iconClassName.equals(that.iconClassName)) {
+        if (!normalizeIconClassName(iconClassName).equals(normalizeIconClassName(that.iconClassName))) {
             return false;
         }
         return url.equals(that.url);
@@ -129,6 +145,13 @@ public class GitLabLink implements Action, IconSpec {
 
     @Override
     public String toString() {
-        return "GitLabLink{" + "iconClassName='" + iconClassName + '\'' + ", url='" + url + '\'' + '}';
+        return "GitLabLink{"
+                + "iconClassName='"
+                + normalizeIconClassName(iconClassName)
+                + '\''
+                + ", url='"
+                + url
+                + '\''
+                + '}';
     }
 }

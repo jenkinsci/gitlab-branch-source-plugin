@@ -7,7 +7,7 @@ import static io.jenkins.plugins.gitlabbranchsource.Cause.GitLabCauseUtils.defau
 import static io.jenkins.plugins.gitlabbranchsource.Cause.GitLabCauseUtils.defaultListSize;
 import static io.jenkins.plugins.gitlabbranchsource.Cause.GitLabCauseUtils.defaultLongString;
 import static io.jenkins.plugins.gitlabbranchsource.Cause.GitLabCauseUtils.defaultVisibilityString;
-import static org.apache.commons.lang.StringUtils.defaultString;
+import static org.apache.commons.lang3.StringUtils.defaultString;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -295,6 +295,9 @@ public class GitLabMergeRequestCauseData {
         this.variables.put(
                 "GITLAB_OA_ACTION",
                 defaultString(mergeRequestEvent.getObjectAttributes().getAction()));
+        this.variables.put(
+                "GITLAB_OA_OLDREV",
+                defaultString(mergeRequestEvent.getObjectAttributes().getOldrev()));
         if (mergeRequestEvent.getObjectAttributes().getAssignee() != null) {
             this.variables.put(
                     "GITLAB_OA_ASSIGNEE_NAME",

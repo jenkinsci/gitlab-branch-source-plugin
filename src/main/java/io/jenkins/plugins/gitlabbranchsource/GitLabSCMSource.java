@@ -11,10 +11,13 @@ import static io.jenkins.plugins.gitlabbranchsource.helpers.GitLabHelper.splitPa
 import static io.jenkins.plugins.gitlabbranchsource.helpers.GitLabHelper.tagUriTemplate;
 import static io.jenkins.plugins.gitlabbranchsource.helpers.GitLabIcons.ICON_GITLAB;
 
+import com.cloudbees.plugins.credentials.CredentialsMatcher;
 import com.cloudbees.plugins.credentials.CredentialsMatchers;
 import com.cloudbees.plugins.credentials.CredentialsProvider;
+import com.cloudbees.plugins.credentials.common.StandardCredentials;
 import com.cloudbees.plugins.credentials.common.StandardListBoxModel;
 import com.cloudbees.plugins.credentials.common.StandardUsernameCredentials;
+import com.cloudbees.plugins.credentials.domains.DomainRequirement;
 import edu.umd.cs.findbugs.annotations.NonNull;
 import edu.umd.cs.findbugs.annotations.Nullable;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
@@ -24,13 +27,18 @@ import hudson.Util;
 import hudson.console.HyperlinkNote;
 import hudson.model.Action;
 import hudson.model.Item;
+import hudson.model.ItemGroup;
 import hudson.model.Queue;
 import hudson.model.TaskListener;
 import hudson.scm.SCM;
 import hudson.security.ACL;
+import hudson.security.ACLContext;
+import hudson.util.FormValidation;
 import hudson.util.ListBoxModel;
 import io.jenkins.plugins.gitlabbranchsource.helpers.GitLabAvatar;
 import io.jenkins.plugins.gitlabbranchsource.helpers.GitLabLink;
+import io.jenkins.plugins.gitlabbranchsource.helpers.Sleeper;
+import io.jenkins.plugins.gitlabserverconfig.credentials.GroupAccessToken;
 import io.jenkins.plugins.gitlabserverconfig.credentials.PersonalAccessToken;
 import io.jenkins.plugins.gitlabserverconfig.servers.GitLabServer;
 import io.jenkins.plugins.gitlabserverconfig.servers.GitLabServers;
@@ -47,7 +55,16 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.stream.Collectors;
@@ -84,9 +101,7 @@ import jenkins.scm.impl.UncategorizedSCMHeadCategory;
 import jenkins.scm.impl.form.NamedArrayList;
 import jenkins.scm.impl.trait.Discovery;
 import jenkins.scm.impl.trait.Selection;
-import org.apache.commons.lang.StringUtils;
-import org.gitlab4j.api.Constants;
-import org.gitlab4j.api.Constants.MergeRequestState;
+import org.apache.commons.lang3.StringUtils;
 import org.gitlab4j.api.GitLabApi;
 import org.gitlab4j.api.GitLabApiException;
 import org.gitlab4j.api.models.AccessLevel;
@@ -96,6 +111,8 @@ import org.gitlab4j.api.models.MergeRequest;
 import org.gitlab4j.api.models.Project;
 import org.gitlab4j.api.models.ProjectFilter;
 import org.gitlab4j.api.models.Tag;
+import org.gitlab4j.models.Constants;
+import org.gitlab4j.models.Constants.MergeRequestState;
 import org.jenkins.ui.icon.IconSpec;
 import org.jenkinsci.Symbol;
 import org.jenkinsci.plugins.gitclient.GitClient;
@@ -103,6 +120,8 @@ import org.kohsuke.stapler.AncestorInPath;
 import org.kohsuke.stapler.DataBoundConstructor;
 import org.kohsuke.stapler.DataBoundSetter;
 import org.kohsuke.stapler.QueryParameter;
+import org.kohsuke.stapler.verb.POST;
+import org.springframework.security.core.Authentication;
 
 public class GitLabSCMSource extends AbstractGitSCMSource {
 
@@ -117,6 +136,12 @@ public class GitLabSCMSource extends AbstractGitSCMSource {
     private String httpRemote;
     private transient Project gitlabProject;
     private Long projectId;
+    private Long lastRetrieveTimestamp;
+    private Integer indexingTimeout = 0;
+
+    private static final Integer MAX_RETRIES = 5;
+
+    private static final Integer INITIAL_DELAY_MS = 5000;
 
     /**
      * The cache of {@link ObjectMetadataAction} instances for each open MR.
@@ -166,6 +191,14 @@ public class GitLabSCMSource extends AbstractGitSCMSource {
         this.sshRemote = sshRemote;
     }
 
+    public Long getLastRetrieveTimestamp() {
+        return lastRetrieveTimestamp;
+    }
+
+    public void setLastRetrieveTimestamp(Long lastRetrieveTimestamp) {
+        this.lastRetrieveTimestamp = lastRetrieveTimestamp;
+    }
+
     public String getProjectName() {
         return projectName;
     }
@@ -189,6 +222,15 @@ public class GitLabSCMSource extends AbstractGitSCMSource {
         this.credentialsId = credentialsId;
     }
 
+    public Integer getIndexingTimeout() {
+        return indexingTimeout;
+    }
+
+    @DataBoundSetter
+    public void setIndexingTimeout(Integer indexingTimeout) {
+        this.indexingTimeout = indexingTimeout;
+    }
+
     @Override
     public String getRemote() {
         return GitLabSCMBuilder.checkoutUriTemplate(
@@ -201,22 +243,126 @@ public class GitLabSCMSource extends AbstractGitSCMSource {
                 .expand();
     }
 
-    protected Project getGitlabProject() {
+    /**
+     * See {@link #getGitlabProject(GitLabApi)}.<br/>
+     * This method uses this object's pre-configured {@link #getOwner()} and {@link #serverName}
+     * to build the GitLab API endpoint that will be used.
+     *
+     * @see #getGitlabProject(GitLabApi)
+     */
+    protected Project getGitlabProject() throws GitLabApiException {
         if (gitlabProject == null) {
-            getGitlabProject(apiBuilder(this.getOwner(), serverName));
+            try (GitLabApi gitLabApi = createGitLabApi()) {
+                getGitlabProject(gitLabApi);
+            }
         }
         return gitlabProject;
     }
 
-    protected Project getGitlabProject(GitLabApi gitLabApi) {
+    private GitLabApi createGitLabApi() {
+        GitLabApi gitLabApi = apiBuilder(this.getOwner(), serverName, credentialsId);
+        if (indexingTimeout != null && indexingTimeout > 0) {
+            int timeoutMillis =
+                    (int) Math.min(TimeUnit.SECONDS.toMillis(indexingTimeout.longValue()), Integer.MAX_VALUE);
+            gitLabApi.setRequestTimeout(timeoutMillis, timeoutMillis);
+        }
+        return gitLabApi;
+    }
+
+    private GitLabApi registerApi(
+            GitLabApi gitLabApi,
+            AtomicReference<GitLabApi> activeApi,
+            AtomicBoolean cancelled,
+            AtomicBoolean apiClosed) {
+        activeApi.set(gitLabApi);
+        if (cancelled.get()) {
+            closeApi(activeApi, apiClosed);
+        }
+        return gitLabApi;
+    }
+
+    private static void cancelApiTask(
+            @Nullable Future<?> future,
+            AtomicReference<GitLabApi> activeApi,
+            AtomicBoolean cancelled,
+            AtomicBoolean apiClosed) {
+        // Close admission before interrupting. The caller's publication lock drains work already in progress.
+        cancelled.set(true);
+        if (future != null) {
+            future.cancel(true);
+        }
+        closeApi(activeApi, apiClosed);
+    }
+
+    private static void closeApi(AtomicReference<GitLabApi> activeApi, AtomicBoolean apiClosed) {
+        GitLabApi gitLabApi = activeApi.get();
+        if (gitLabApi != null && apiClosed.compareAndSet(false, true)) {
+            gitLabApi.close();
+        }
+    }
+
+    /**
+     * Returns the configuration of the corresponding GitLab project. As a side-effect, fills in
+     * the {@link #sshRemote}, {@link #httpRemote} and {@link #projectId} fields.<br/>
+     * Note that if any error occurs when communicating with the GitLab API,
+     * the fields mentioned above may be left empty. Only if this method returns successfully
+     * can they be guaranteed to be filled in.
+     *
+     * @param gitLabApi The reference to the GitLab API server.
+     * @return The GitLab Project representing this object, as pointed at by the {@link #projectPath}.
+     * @throws GitLabApiException When any exception occurs while communicating with a GitLab API endpoint.
+     */
+    protected Project getGitlabProject(GitLabApi gitLabApi) throws GitLabApiException {
+        return getGitlabProject(gitLabApi, new Object(), new AtomicBoolean());
+    }
+
+    private Project getGitlabProject(GitLabApi gitLabApi, Object retrievalLock, AtomicBoolean cancelled)
+            throws GitLabApiException {
         if (gitlabProject == null) {
+            ExecutorService executor = Executors.newSingleThreadExecutor();
+            Authentication auth = Jenkins.getAuthentication2();
+
+            Future<Project> future = executor.submit(() -> {
+                try (ACLContext aclCtx = ACL.as2(auth)) {
+                    return gitLabApi.getProjectApi().getProject(projectPath);
+                }
+            });
+
+            Project project;
             try {
-                gitlabProject = gitLabApi.getProjectApi().getProject(projectPath);
-                sshRemote = gitlabProject.getSshUrlToRepo();
-                httpRemote = gitlabProject.getHttpUrlToRepo();
-                projectId = gitlabProject.getId();
-            } catch (GitLabApiException e) {
-                throw new IllegalStateException("Failed to retrieve project " + projectPath, e);
+                if (indexingTimeout != null && indexingTimeout > 0) {
+                    project = future.get(indexingTimeout, TimeUnit.SECONDS);
+                } else {
+                    project = future.get();
+                }
+            } catch (ExecutionException e) {
+                Throwable cause = e.getCause();
+                if (cause instanceof GitLabApiException) {
+                    throw (GitLabApiException) cause;
+                }
+                throw new RuntimeException(e);
+            } catch (InterruptedException e) {
+                future.cancel(true);
+                Thread.currentThread().interrupt();
+                throw new RuntimeException(e);
+            } catch (TimeoutException e) {
+                future.cancel(true);
+                throw new RuntimeException("Operation timed out while fetching data from GitLab", e);
+            } finally {
+                executor.shutdown();
+            }
+            String projectSshRemote = project.getSshUrlToRepo();
+            String projectHttpRemote = project.getHttpUrlToRepo();
+            Long id = project.getId();
+            // Publish the complete snapshot before owner saving, or discard it after cancellation.
+            synchronized (retrievalLock) {
+                if (cancelled.get()) {
+                    throw new CancellationException("Retrieval cancelled before publishing project metadata");
+                }
+                sshRemote = projectSshRemote;
+                httpRemote = projectHttpRemote;
+                projectId = id;
+                gitlabProject = project;
             }
         }
         return gitlabProject;
@@ -224,17 +370,59 @@ public class GitLabSCMSource extends AbstractGitSCMSource {
 
     // This method always returns the latest list of members of the project
     public HashMap<String, AccessLevel> getMembers() {
+        GitLabApi gitLabApi = createGitLabApi();
+        try {
+            return getMembers(gitLabApi);
+        } finally {
+            gitLabApi.close();
+        }
+    }
+
+    private HashMap<String, AccessLevel> getMembers(GitLabApi gitLabApi) {
         HashMap<String, AccessLevel> members = new HashMap<>();
         try {
-            GitLabApi gitLabApi = apiBuilder(this.getOwner(), serverName);
-            for (Member m : gitLabApi.getProjectApi().getAllMembers(projectPath)) {
+            for (Member m : getMembersWithRetries(gitLabApi)) {
                 members.put(m.getUsername(), m.getAccessLevel());
             }
         } catch (GitLabApiException e) {
             LOGGER.log(Level.WARNING, "Exception while fetching members" + e, e);
             return new HashMap<>();
+        } catch (InterruptedException e) {
+            throw new RuntimeException(e);
         }
         return members;
+    }
+
+    private List<Member> getMembersWithRetries(GitLabApi gitLabApi) throws GitLabApiException, InterruptedException {
+        int delay = INITIAL_DELAY_MS;
+        int attemptNb = 0;
+        final Sleeper sleeper = new Sleeper();
+        while (true) {
+            try {
+                return gitLabApi.getProjectApi().getAllMembers(projectPath);
+            } catch (GitLabApiException | RuntimeException e) {
+                if (isRateLimitException(e)) {
+                    sleeper.sleep(delay);
+                    delay *= 2;
+                    attemptNb++;
+                    if (attemptNb > MAX_RETRIES) {
+                        throw e;
+                    }
+                    continue;
+                }
+                throw e;
+            }
+        }
+    }
+
+    private static boolean isRateLimitException(Exception e) {
+        if (e instanceof GitLabApiException) {
+            return ((GitLabApiException) e).getHttpStatus() == 429;
+        } else if (e.getCause() != null && e.getCause().getClass().isAssignableFrom(GitLabApiException.class)) {
+            GitLabApiException cause = (GitLabApiException) e.getCause();
+            return cause.getHttpStatus() == 429;
+        }
+        return false;
     }
 
     public Long getProjectId() {
@@ -257,61 +445,151 @@ public class GitLabSCMSource extends AbstractGitSCMSource {
         this.traits = new ArrayList<>(Util.fixNull(traits));
     }
 
+    /**
+     * Saves the current state of this object into a configuration file.
+     *
+     * @throws IOException When saving into the file fails.
+     */
+    private void saveOwner() throws IOException {
+        SCMSourceOwner owner = this.getOwner();
+        if (owner != null) {
+            // Cancellation cleanup may restore interruption before this file-backed save.
+            boolean interrupted = Thread.interrupted();
+            try {
+                owner.save();
+            } finally {
+                if (interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        }
+    }
+
+    /**
+     * When the jobDSL plugin is called, one of the retrieve() methods ends up being called.
+     * When those methods fail to communicate with GitLab, the config.xml file corresponding to
+     * the pipeline being analysed is not saved.
+     * Later, the jobDSL only calls those methods to update the configurations when there are
+     * changes to the configuration.
+     * <p/>
+     * Because in the above case, the config didn't change, these retrieve() methods are never
+     * called again.
+     * Save a timestamp after a GitLab API or client initialization failure so Job DSL can retry
+     * an otherwise unchanged configuration. Successful retrievals must not update this field: Branch API includes it
+     * in the source configuration digest, so changing it would cause organisation scans to
+     * reindex unchanged projects.
+     *
+     * @throws IOException When saving into the file fails.
+     */
+    private void saveTimestampInOwner() throws IOException {
+        setLastRetrieveTimestamp(System.currentTimeMillis());
+        saveOwner();
+    }
+
     @Override
     protected SCMRevision retrieve(@NonNull SCMHead head, @NonNull TaskListener listener)
             throws IOException, InterruptedException {
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        Future<SCMRevision> future = null;
+        AtomicReference<GitLabApi> activeApi = new AtomicReference<>();
+        AtomicBoolean cancelled = new AtomicBoolean();
+        AtomicBoolean apiClosed = new AtomicBoolean();
+        Object retrievalLock = new Object();
+        Authentication auth = Jenkins.getAuthentication2();
         try {
-            GitLabApi gitLabApi = apiBuilder(this.getOwner(), serverName);
-            getGitlabProject(gitLabApi);
-            if (head instanceof BranchSCMHead) {
-                listener.getLogger().format("Querying the current revision of branch %s...%n", head.getName());
-                String revision = gitLabApi
-                        .getRepositoryApi()
-                        .getBranch(gitlabProject, head.getName())
-                        .getCommit()
-                        .getId();
-                listener.getLogger().format("Current revision of branch %s is %s%n", head.getName(), revision);
-                return new BranchSCMRevision((BranchSCMHead) head, revision);
-            } else if (head instanceof MergeRequestSCMHead) {
-                MergeRequestSCMHead h = (MergeRequestSCMHead) head;
-                listener.getLogger().format("Querying the current revision of merge request #%s...%n", h.getId());
-                MergeRequest mr =
-                        gitLabApi.getMergeRequestApi().getMergeRequest(gitlabProject, Long.parseLong(h.getId()));
-                String targetSha = gitLabApi
-                        .getRepositoryApi()
-                        .getBranch(mr.getTargetProjectId(), mr.getTargetBranch())
-                        .getCommit()
-                        .getId();
-                if (mr.getState().equals(Constants.MergeRequestState.OPENED.toString())) {
-                    listener.getLogger()
-                            .format("Current revision of merge request #%s is %s%n", h.getId(), mr.getSha());
-                    return new MergeRequestSCMRevision(
-                            h,
-                            new BranchSCMRevision(h.getTarget(), targetSha),
-                            new BranchSCMRevision(new BranchSCMHead(h.getOriginName()), mr.getSha()));
-                } else {
-                    listener.getLogger().format("Merge request #%s is CLOSED%n", h.getId());
-                    return null;
+            future = executor.submit(() -> {
+                try (ACLContext aclCtx = ACL.as2(auth)) {
+                    GitLabApi gitLabApi = registerApi(createGitLabApi(), activeApi, cancelled, apiClosed);
+                    if (cancelled.get()) {
+                        return null;
+                    }
+                    return retrieveRevision(gitLabApi, head, listener, retrievalLock, cancelled);
                 }
-            } else if (head instanceof GitLabTagSCMHead) {
-                listener.getLogger().format("Querying the current revision of tag %s...%n", head.getName());
-                String revision = gitLabApi
-                        .getTagsApi()
-                        .getTag(gitlabProject, head.getName())
-                        .getCommit()
-                        .getId();
-                listener.getLogger().format("Current revision of tag %s is %s%n", head.getName(), revision);
-                return new GitTagSCMRevision((GitLabTagSCMHead) head, revision);
+            });
+
+            if (indexingTimeout != null && indexingTimeout > 0) {
+                return future.get(indexingTimeout, TimeUnit.SECONDS);
             } else {
-                listener.getLogger()
-                        .format(
-                                "Unknown head: %s of type %s%n",
-                                head.getName(), head.getClass().getName());
+                return future.get();
+            }
+        } catch (TimeoutException e) {
+            listener.getLogger().println("SCM revision fetch operation timed out");
+            cancelApiTask(future, activeApi, cancelled, apiClosed);
+            synchronized (retrievalLock) {
+                saveTimestampInOwner();
+            }
+            throw new IOException("SCM revision fetch operation timed out", e);
+        } catch (InterruptedException e) {
+            listener.getLogger().println("Failed to retrieve SCM revision");
+            cancelApiTask(future, activeApi, cancelled, apiClosed);
+            synchronized (retrievalLock) {
+                saveTimestampInOwner();
+            }
+            throw e;
+        } catch (ExecutionException e) {
+            synchronized (retrievalLock) {
+                saveTimestampInOwner();
+            }
+            Throwable cause = e.getCause();
+            if (cause instanceof RuntimeException) {
+                throw (RuntimeException) cause;
+            }
+            String message = "Failed to retrieve SCM revision for " + head.getName();
+            listener.getLogger().println(message);
+            throw new IOException(message, cause != null ? cause : e);
+        } finally {
+            executor.shutdown();
+            closeApi(activeApi, apiClosed);
+        }
+    }
+
+    private SCMRevision retrieveRevision(
+            GitLabApi gitLabApi, SCMHead head, TaskListener listener, Object retrievalLock, AtomicBoolean cancelled)
+            throws GitLabApiException {
+        getGitlabProject(gitLabApi, retrievalLock, cancelled);
+        if (head instanceof BranchSCMHead) {
+            listener.getLogger().format("Querying the current revision of branch %s...%n", head.getName());
+            String revision = gitLabApi
+                    .getRepositoryApi()
+                    .getBranch(gitlabProject, head.getName())
+                    .getCommit()
+                    .getId();
+            listener.getLogger().format("Current revision of branch %s is %s%n", head.getName(), revision);
+            return new BranchSCMRevision((BranchSCMHead) head, revision);
+        } else if (head instanceof MergeRequestSCMHead) {
+            MergeRequestSCMHead h = (MergeRequestSCMHead) head;
+            listener.getLogger().format("Querying the current revision of merge request #%s...%n", h.getId());
+            MergeRequest mr = gitLabApi.getMergeRequestApi().getMergeRequest(gitlabProject, Long.parseLong(h.getId()));
+            String targetSha = gitLabApi
+                    .getRepositoryApi()
+                    .getBranch(mr.getTargetProjectId(), mr.getTargetBranch())
+                    .getCommit()
+                    .getId();
+            if (mr.getState().equals(Constants.MergeRequestState.OPENED.toString())) {
+                listener.getLogger().format("Current revision of merge request #%s is %s%n", h.getId(), mr.getSha());
+                return new MergeRequestSCMRevision(
+                        h,
+                        new BranchSCMRevision(h.getTarget(), targetSha),
+                        new BranchSCMRevision(new BranchSCMHead(h.getOriginName()), mr.getSha()));
+            } else {
+                listener.getLogger().format("Merge request #%s is CLOSED%n", h.getId());
                 return null;
             }
-        } catch (GitLabApiException e) {
-            LOGGER.log(Level.WARNING, "Exception caught:" + e, e);
-            throw new IOException("Failed to retrieve the SCM revision for " + head.getName(), e);
+        } else if (head instanceof GitLabTagSCMHead) {
+            listener.getLogger().format("Querying the current revision of tag %s...%n", head.getName());
+            String revision = gitLabApi
+                    .getTagsApi()
+                    .getTag(gitlabProject, head.getName())
+                    .getCommit()
+                    .getId();
+            listener.getLogger().format("Current revision of tag %s is %s%n", head.getName(), revision);
+            return new GitTagSCMRevision((GitLabTagSCMHead) head, revision);
+        } else {
+            listener.getLogger()
+                    .format(
+                            "Unknown head: %s of type %s%n",
+                            head.getName(), head.getClass().getName());
+            return null;
         }
     }
 
@@ -322,14 +600,123 @@ public class GitLabSCMSource extends AbstractGitSCMSource {
             SCMHeadEvent<?> event,
             @NonNull TaskListener listener)
             throws IOException, InterruptedException {
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        Future<?> future = null;
+        AtomicReference<GitLabApi> activeApi = new AtomicReference<>();
+        AtomicBoolean cancelled = new AtomicBoolean();
+        AtomicBoolean apiClosed = new AtomicBoolean();
+        Object retrievalLock = new Object();
+        SCMHeadObserver cancellableObserver = new SCMHeadObserver() {
+            @Override
+            public void observe(SCMHead head, SCMRevision revision) throws IOException, InterruptedException {
+                synchronized (retrievalLock) {
+                    if (!cancelled.get()) {
+                        observer.observe(head, revision);
+                    }
+                }
+            }
+
+            @Override
+            public boolean isObserving() {
+                synchronized (retrievalLock) {
+                    return !cancelled.get() && observer.isObserving();
+                }
+            }
+
+            @Override
+            public Set<SCMHead> getIncludes() {
+                synchronized (retrievalLock) {
+                    return cancelled.get() ? Set.of() : observer.getIncludes();
+                }
+            }
+        };
+        boolean ownerSavedOnFailure = false;
         try {
-            GitLabApi gitLabApi = apiBuilder(this.getOwner(), serverName);
-            getGitlabProject(gitLabApi);
+            Authentication auth = Jenkins.getAuthentication2();
+            future = executor.submit(() -> {
+                try (ACLContext aclCtx = ACL.as2(auth)) {
+                    GitLabApi gitLabApi = registerApi(createGitLabApi(), activeApi, cancelled, apiClosed);
+                    if (cancelled.get()) {
+                        return null;
+                    }
+                    retrieveHeads(gitLabApi, criteria, cancellableObserver, listener, retrievalLock, cancelled);
+                    return null;
+                }
+            });
+
+            if (indexingTimeout != null && indexingTimeout > 0) {
+                future.get(indexingTimeout, TimeUnit.SECONDS);
+            } else {
+                future.get();
+            }
+
+        } catch (TimeoutException e) {
+            cancelApiTask(future, activeApi, cancelled, apiClosed);
+            listener.getLogger().println("Operation timed out while fetching data from GitLab");
+            synchronized (retrievalLock) {
+                saveTimestampInOwner();
+            }
+            ownerSavedOnFailure = true;
+            throw new IOException("Operation timed out while fetching data from GitLab", e);
+        } catch (InterruptedException e) {
+            listener.getLogger().println("Failed to fetch latest heads");
+            cancelApiTask(future, activeApi, cancelled, apiClosed);
+            synchronized (retrievalLock) {
+                saveTimestampInOwner();
+            }
+            ownerSavedOnFailure = true;
+            throw e;
+        } catch (ExecutionException e) {
+            ownerSavedOnFailure = true;
+            synchronized (retrievalLock) {
+                saveTimestampInOwner();
+            }
+            Throwable cause = e.getCause();
+            if (cause instanceof InterruptedException) {
+                throw (InterruptedException) cause;
+            }
+            if (cause instanceof IOException) {
+                throw (IOException) cause;
+            }
+            if (cause instanceof RuntimeException) {
+                throw (RuntimeException) cause;
+            }
+            listener.getLogger().println("Failed to fetch latest heads");
+            throw new IOException("Failed to fetch latest heads", cause != null ? cause : e);
+        } finally {
+            executor.shutdown();
+            synchronized (retrievalLock) {
+                // Wait for any observer callback already in progress before completing cancellation.
+                closeApi(activeApi, apiClosed);
+                if (!ownerSavedOnFailure) {
+                    saveOwner();
+                }
+            }
+        }
+    }
+
+    private void retrieveHeads(
+            GitLabApi gitLabApi,
+            SCMSourceCriteria criteria,
+            SCMHeadObserver observer,
+            TaskListener listener,
+            Object retrievalLock,
+            AtomicBoolean cancelled)
+            throws IOException, InterruptedException {
+        try {
+            try {
+                getGitlabProject(gitLabApi, retrievalLock, cancelled);
+            } catch (GitLabApiException e) {
+                LOGGER.log(Level.WARNING, "Failed to fetch GitLab project details for " + projectPath, e);
+                throw new IOException("Failed to fetch GitLab project details for " + projectPath, e);
+            } catch (RuntimeException e) {
+                throw e;
+            }
             GitLabSCMSourceContext ctx = new GitLabSCMSourceContext(criteria, observer).withTraits(getTraits());
             try (GitLabSCMSourceRequest request = ctx.newRequest(this, listener)) {
                 request.setGitLabApi(gitLabApi);
                 request.setProject(gitlabProject);
-                request.setMembers(getMembers());
+                request.setMembers(getMembers(gitLabApi));
                 if (request.isFetchBranches()) {
                     request.setBranches(gitLabApi.getRepositoryApi().getBranches(gitlabProject));
                 }
@@ -394,7 +781,7 @@ public class GitLabSCMSource extends AbstractGitSCMSource {
                                     public SCMSourceCriteria.Probe create(
                                             @NonNull BranchSCMHead head, @Nullable BranchSCMRevision revision)
                                             throws IOException {
-                                        return createProbe(head, revision);
+                                        return createProbe(head, revision, gitLabApi);
                                     }
                                 },
                                 (SCMSourceRequest.Witness) (head, revision, isMatch) -> {
@@ -414,16 +801,40 @@ public class GitLabSCMSource extends AbstractGitSCMSource {
                     int count = 0;
                     listener.getLogger().format("%nChecking merge requests..%n");
                     HashMap<Long, String> forkMrSources = new HashMap<>();
+                    // Revision of each target branch, resolved once per retrieve. Most merge requests of a
+                    // project share a handful of target branches, and one GET per merge request is what
+                    // exhausts GitLab.com's per-user rate limit on projects with many open merge requests.
+                    Map<String, String> targetShaCache = new HashMap<>();
+                    // Event-driven retrieves are scoped to the merge requests of the event: the observer
+                    // ignores every other head, so there is no point paying API calls for them.
+                    Set<Long> requestedMrs = request.getRequestedMergeRequestNumbers();
+                    if (requestedMrs != null) {
+                        listener.getLogger()
+                                .format(
+                                        "Only inspecting the merge requests this request is scoped to: %s%n",
+                                        requestedMrs.stream()
+                                                .sorted()
+                                                .map(iid -> "!" + iid)
+                                                .collect(Collectors.joining(", ")));
+                    }
                     for (MergeRequest mr : request.getMergeRequests()) {
-                        mergeRequestContributorCache.put(
-                                mr.getIid(),
-                                new ContributorMetadataAction(
-                                        mr.getAuthor().getUsername(),
-                                        mr.getAuthor().getName(),
-                                        mr.getAuthor().getEmail()));
-                        mergeRequestMetadataCache.put(
-                                mr.getIid(),
-                                new ObjectMetadataAction(mr.getTitle(), mr.getDescription(), mr.getWebUrl()));
+                        synchronized (retrievalLock) {
+                            if (request.isComplete()) {
+                                return;
+                            }
+                            mergeRequestContributorCache.put(
+                                    mr.getIid(),
+                                    new ContributorMetadataAction(
+                                            mr.getAuthor().getUsername(),
+                                            mr.getAuthor().getName(),
+                                            mr.getAuthor().getEmail()));
+                            mergeRequestMetadataCache.put(
+                                    mr.getIid(),
+                                    new ObjectMetadataAction(mr.getTitle(), mr.getDescription(), mr.getWebUrl()));
+                        }
+                        if (requestedMrs != null && !requestedMrs.contains(mr.getIid())) {
+                            continue;
+                        }
                         count++;
                         listener.getLogger()
                                 .format(
@@ -459,21 +870,35 @@ public class GitLabSCMSource extends AbstractGitSCMSource {
                         } else if (fork) {
                             originProjectPath = forkMrSources.get(mr.getSourceProjectId());
                         }
-                        String targetSha;
-                        try {
-                            targetSha = gitLabApi
-                                    .getRepositoryApi()
-                                    .getBranch(mr.getTargetProjectId(), mr.getTargetBranch())
-                                    .getCommit()
-                                    .getId();
-                        } catch (Exception e) {
-                            listener.getLogger()
-                                    .format(
-                                            "Failed getting TargetBranch from Merge Request: " + mr.getIid() + " ("
-                                                    + mr.getTitle() + ")%n%s",
-                                            e);
-                            continue;
+                        String targetShaKey = mr.getTargetProjectId() + "/" + mr.getTargetBranch();
+                        String targetSha = targetShaCache.get(targetShaKey);
+                        if (targetSha == null) {
+                            try {
+                                targetSha = gitLabApi
+                                        .getRepositoryApi()
+                                        .getBranch(mr.getTargetProjectId(), mr.getTargetBranch())
+                                        .getCommit()
+                                        .getId();
+                            } catch (Exception e) {
+                                if (e instanceof GitLabApiException gle && gle.getHttpStatus() == 429) {
+                                    // Skipping on a rate limit would silently drop this merge request (and let
+                                    // a scan treat its job as orphaned): fail the whole retrieve instead.
+                                    listener.getLogger()
+                                            .format(
+                                                    "GitLab rate limit (HTTP 429) while reading the target branch of merge request !%d; aborting instead of silently skipping merge requests%n",
+                                                    mr.getIid());
+                                    throw gle;
+                                }
+                                listener.getLogger()
+                                        .format(
+                                                "Failed getting TargetBranch from Merge Request: " + mr.getIid() + " ("
+                                                        + mr.getTitle() + ")%n%s",
+                                                e);
+                                continue;
+                            }
+                            targetShaCache.put(targetShaKey, targetSha);
                         }
+                        final String resolvedTargetSha = targetSha;
                         LOGGER.log(
                                 Level.FINE,
                                 String.format(
@@ -501,7 +926,7 @@ public class GitLabSCMSource extends AbstractGitSCMSource {
                                                     head,
                                                     new BranchSCMRevision(
                                                             head.getTarget(),
-                                                            targetSha // Latest revision of target branch
+                                                            resolvedTargetSha // Latest revision of target branch
                                                             ),
                                                     new BranchSCMRevision(
                                                             new BranchSCMHead(head.getOriginName()), mr.getSha())),
@@ -516,7 +941,8 @@ public class GitLabSCMSource extends AbstractGitSCMSource {
                                             if (!isTrusted) {
                                                 listener.getLogger().format("(not from a trusted source)%n");
                                             }
-                                            return createProbe(isTrusted ? head : head.getTarget(), revision);
+                                            return createProbe(
+                                                    isTrusted ? head : head.getTarget(), revision, gitLabApi);
                                         }
                                     },
                                     (SCMSourceRequest.Witness) (head, revision, isMatch) -> {
@@ -561,7 +987,7 @@ public class GitLabSCMSource extends AbstractGitSCMSource {
                                     public SCMSourceCriteria.Probe create(
                                             @NonNull GitLabTagSCMHead head, @Nullable GitTagSCMRevision revision)
                                             throws IOException {
-                                        return createProbe(head, revision);
+                                        return createProbe(head, revision, gitLabApi);
                                     }
                                 },
                                 (SCMSourceRequest.Witness) (head1, revision, isMatch) -> {
@@ -581,11 +1007,6 @@ public class GitLabSCMSource extends AbstractGitSCMSource {
         } catch (GitLabApiException e) {
             LOGGER.log(Level.WARNING, "Exception caught:" + e, e);
             throw new IOException("Failed to fetch latest heads", e);
-        } finally {
-            SCMSourceOwner owner = this.getOwner();
-            if (owner != null) {
-                owner.save();
-            }
         }
     }
 
@@ -610,16 +1031,33 @@ public class GitLabSCMSource extends AbstractGitSCMSource {
 
     @NonNull
     @Override
-    protected List<Action> retrieveActions(SCMSourceEvent event, @NonNull TaskListener listener) {
+    protected List<Action> retrieveActions(SCMSourceEvent event, @NonNull TaskListener listener) throws IOException {
+        if (indexingTimeout != null && indexingTimeout > 0) {
+            listener.getLogger()
+                    .println("Starting Gitlab Indexing: #Gitlab Server: " + serverName + " #Timeout: "
+                            + indexingTimeout);
+        } else {
+            listener.getLogger().println("Starting Gitlab Indexing: #Gitlab Server: " + serverName + " #Timeout: N/A");
+        }
+
         List<Action> result = new ArrayList<>();
-        getGitlabProject();
+        try {
+            getGitlabProject();
+        } catch (GitLabApiException e) {
+            LOGGER.log(Level.WARNING, "Failed to fetch GitLab project details for " + projectPath, e);
+            saveTimestampInOwner();
+            throw new IOException("Failed to fetch GitLab project details for " + projectPath, e);
+        } catch (RuntimeException e) {
+            saveTimestampInOwner();
+            throw e;
+        }
         GitLabSCMSourceContext ctx = new GitLabSCMSourceContext(null, SCMHeadObserver.none()).withTraits(traits);
         String projectUrl = gitlabProject.getWebUrl();
         String name = StringUtils.isBlank(projectName) ? gitlabProject.getNameWithNamespace() : projectName;
         result.add(new ObjectMetadataAction(name, gitlabProject.getDescription(), projectUrl));
         String avatarUrl = gitlabProject.getAvatarUrl();
         if (!ctx.projectAvatarDisabled() && StringUtils.isNotBlank(avatarUrl)) {
-            result.add(new GitLabAvatar(avatarUrl));
+            result.add(new GitLabAvatar(avatarUrl, getServerName()));
         }
         result.add(GitLabLink.toProject(projectUrl));
         return result;
@@ -627,8 +1065,23 @@ public class GitLabSCMSource extends AbstractGitSCMSource {
 
     @NonNull
     @Override
-    protected List<Action> retrieveActions(@NonNull SCMHead head, SCMHeadEvent event, @NonNull TaskListener listener) {
-        getGitlabProject();
+    protected List<Action> retrieveActions(@NonNull SCMHead head, SCMHeadEvent event, @NonNull TaskListener listener)
+            throws IOException {
+        Object timeoutDisplay = (indexingTimeout != null && indexingTimeout > 0) ? indexingTimeout : "N/A";
+        listener.getLogger()
+                .println(String.format(
+                        "Starting Gitlab Indexing: #Gitlab Server: %s #Timeout: %s", serverName, timeoutDisplay));
+
+        try {
+            getGitlabProject();
+        } catch (GitLabApiException e) {
+            LOGGER.log(Level.WARNING, "Failed to fetch GitLab project details for " + projectPath, e);
+            saveTimestampInOwner();
+            throw new IOException("Failed to fetch GitLab project details for " + projectPath, e);
+        } catch (RuntimeException e) {
+            saveTimestampInOwner();
+            throw e;
+        }
         List<Action> result = new ArrayList<>();
         if (head instanceof BranchSCMHead) {
             String branchUrl = branchUriTemplate(gitlabProject.getWebUrl())
@@ -676,17 +1129,24 @@ public class GitLabSCMSource extends AbstractGitSCMSource {
     public SCMRevision getTrustedRevision(@NonNull SCMRevision revision, @NonNull TaskListener listener) {
         if (revision instanceof MergeRequestSCMRevision) {
             MergeRequestSCMHead head = (MergeRequestSCMHead) revision.getHead();
-            try (GitLabSCMSourceRequest request = new GitLabSCMSourceContext(null, SCMHeadObserver.none())
-                    .withTraits(traits)
-                    .newRequest(this, listener)) {
-                request.setMembers(getMembers());
-                boolean isTrusted = request.isTrusted(head);
-                LOGGER.log(Level.FINEST, String.format("Trusted Revision: %s -> %s", head.getOriginOwner(), isTrusted));
-                if (isTrusted) {
-                    return revision;
+            if (SCMHeadOrigin.Default.class.isAssignableFrom(head.getOrigin().getClass())) {
+                return revision;
+            } else if (SCMHeadOrigin.Fork.class.isAssignableFrom(
+                    head.getOrigin().getClass())) {
+                try (GitLabSCMSourceRequest request = new GitLabSCMSourceContext(null, SCMHeadObserver.none())
+                        .withTraits(traits)
+                        .newRequest(this, listener)) {
+                    request.setMembers(getMembers());
+                    boolean isTrusted = request.isTrusted(head);
+                    LOGGER.log(
+                            Level.FINEST,
+                            String.format("Trusted Revision: %s -> %s", head.getOriginOwner(), isTrusted));
+                    if (isTrusted) {
+                        return revision;
+                    }
+                } catch (IOException | InterruptedException e) {
+                    LOGGER.log(Level.SEVERE, "Exception caught: " + e, e);
                 }
-            } catch (IOException | InterruptedException e) {
-                LOGGER.log(Level.SEVERE, "Exception caught: " + e, e);
             }
             MergeRequestSCMRevision rev = (MergeRequestSCMRevision) revision;
             listener.getLogger()
@@ -722,14 +1182,23 @@ public class GitLabSCMSource extends AbstractGitSCMSource {
     @NonNull
     @Override
     protected SCMProbe createProbe(@NonNull final SCMHead head, SCMRevision revision) throws IOException {
+        return createProbe(head, revision, createGitLabApi());
+    }
+
+    private SCMProbe createProbe(@NonNull final SCMHead head, SCMRevision revision, GitLabApi gitLabApi)
+            throws IOException {
         try {
             GitLabSCMFileSystem.BuilderImpl builder =
                     ExtensionList.lookup(SCMFileSystem.Builder.class).get(GitLabSCMFileSystem.BuilderImpl.class);
             if (builder == null) {
                 throw new AssertionError();
             }
-            GitLabApi gitLabApi = apiBuilder(this.getOwner(), serverName);
-            getGitlabProject(gitLabApi);
+            try {
+                getGitlabProject(gitLabApi);
+            } catch (GitLabApiException e) {
+                LOGGER.log(Level.WARNING, "Failed to fetch GitLab project details for " + projectPath, e);
+                throw new IOException("Failed to fetch GitLab project details for " + projectPath, e);
+            }
             final SCMFileSystem fs = builder.build(head, revision, gitLabApi, projectPath);
             return new SCMProbe() {
                 @NonNull
@@ -786,14 +1255,19 @@ public class GitLabSCMSource extends AbstractGitSCMSource {
         }
     }
 
-    public PersonalAccessToken credentials() {
-        return CredentialsMatchers.firstOrNull(
-                lookupCredentials(
-                        PersonalAccessToken.class,
-                        getOwner(),
-                        Jenkins.getAuthentication(),
-                        fromUri(getServerUrlFromName(serverName)).build()),
-                GitLabServer.CREDENTIALS_MATCHER);
+    public StandardCredentials credentials() {
+        List<StandardCredentials> list = new ArrayList<>();
+        list.addAll(lookupCredentials(
+                PersonalAccessToken.class,
+                getOwner(),
+                Jenkins.getAuthentication(),
+                fromUri(getServerUrlFromName(serverName)).build()));
+        list.addAll(lookupCredentials(
+                GroupAccessToken.class,
+                getOwner(),
+                Jenkins.getAuthentication(),
+                fromUri(getServerUrlFromName(serverName)).build()));
+        return CredentialsMatchers.firstOrNull(list, GitLabServer.CREDENTIALS_MATCHER);
     }
 
     @Symbol("gitlab")
@@ -839,6 +1313,58 @@ public class GitLabSCMSource extends AbstractGitSCMSource {
             return GitLabServers.get().getServerItems();
         }
 
+        @POST
+        public FormValidation doCheckCredentialsId(
+                @AncestorInPath SCMSourceOwner context,
+                @QueryParameter String serverName,
+                @QueryParameter String value) {
+            if (context == null) {
+                if (!Jenkins.get().hasPermission(Jenkins.MANAGE)) {
+                    return FormValidation.ok();
+                }
+            } else {
+                if (!context.hasPermission(Item.EXTENDED_READ)
+                        && !context.hasPermission(CredentialsProvider.USE_ITEM)) {
+                    return FormValidation.ok();
+                }
+            }
+            if (StringUtils.isBlank(serverName)) {
+                return FormValidation.ok();
+            }
+            GitLabServer server = GitLabServers.get().findServer(serverName);
+            if (server == null) {
+                return FormValidation.ok();
+            }
+            if (StringUtils.isBlank(value)) {
+                return FormValidation.warning(Messages.GitLabSCMSource_credentialsRecommended());
+            }
+            List<DomainRequirement> domainRequirements =
+                    fromUri(server.getServerUrl()).build();
+            CredentialsMatcher matcher = CredentialsMatchers.allOf(
+                    CredentialsMatchers.withId(value),
+                    CredentialsMatchers.anyOf(GitClient.CREDENTIALS_MATCHER, GitLabServer.CREDENTIALS_MATCHER));
+            ListBoxModel credentials;
+            if (context == null) {
+                credentials = CredentialsProvider.listCredentialsInItemGroup(
+                        StandardCredentials.class, Jenkins.get(), ACL.SYSTEM2, domainRequirements, matcher);
+            } else {
+                Authentication authentication = context instanceof Queue.Task
+                        ? ((Queue.Task) context).getDefaultAuthentication2()
+                        : ACL.SYSTEM2;
+                if (context instanceof ItemGroup<?> group) {
+                    credentials = CredentialsProvider.listCredentialsInItemGroup(
+                            StandardCredentials.class, group, authentication, domainRequirements, matcher);
+                } else {
+                    credentials = CredentialsProvider.listCredentialsInItem(
+                            StandardCredentials.class, context, authentication, domainRequirements, matcher);
+                }
+            }
+            if (credentials.isEmpty()) {
+                return FormValidation.error(Messages.GitLabSCMSource_selectedCredentialsMissing());
+            }
+            return FormValidation.ok();
+        }
+
         public ListBoxModel doFillCredentialsIdItems(
                 @AncestorInPath SCMSourceOwner context,
                 @QueryParameter String serverName,
@@ -865,13 +1391,14 @@ public class GitLabSCMSource extends AbstractGitSCMSource {
                     context,
                     StandardUsernameCredentials.class,
                     fromUri(getServerUrlFromName(serverName)).build(),
-                    GitClient.CREDENTIALS_MATCHER);
+                    CredentialsMatchers.anyOf(GitClient.CREDENTIALS_MATCHER, GitLabServer.CREDENTIALS_MATCHER));
             return result;
         }
 
         public long getProjectId(
                 @AncestorInPath SCMSourceOwner context,
                 @QueryParameter String projectPath,
+                @QueryParameter String credentialsId,
                 @QueryParameter String serverName) {
             List<GitLabServer> gitLabServers = GitLabServers.get().getServers();
             if (gitLabServers.size() == 0) {
@@ -880,9 +1407,9 @@ public class GitLabSCMSource extends AbstractGitSCMSource {
             try {
                 GitLabApi gitLabApi;
                 if (StringUtils.isBlank(serverName)) {
-                    gitLabApi = apiBuilder(context, gitLabServers.get(0).getName());
+                    gitLabApi = apiBuilder(context, gitLabServers.get(0).getName(), credentialsId);
                 } else {
-                    gitLabApi = apiBuilder(context, serverName);
+                    gitLabApi = apiBuilder(context, serverName, credentialsId);
                 }
                 if (StringUtils.isNotBlank(projectPath)) {
                     return gitLabApi.getProjectApi().getProject(projectPath).getId();
@@ -895,8 +1422,22 @@ public class GitLabSCMSource extends AbstractGitSCMSource {
 
         public ListBoxModel doFillProjectPathItems(
                 @AncestorInPath SCMSourceOwner context,
+                @QueryParameter String credentialsId,
                 @QueryParameter String serverName,
                 @QueryParameter String projectOwner) {
+            if (context == null) {
+                if (!Jenkins.get().hasPermission(Jenkins.MANAGE)) {
+                    // must have admin if you want the list without a context
+                    return new StandardListBoxModel().includeEmptyValue();
+                }
+            } else {
+                if (!context.hasPermission(Item.EXTENDED_READ)
+                        && !context.hasPermission(CredentialsProvider.USE_ITEM)) {
+                    // must be able to read the configuration or use the item credentials if you
+                    // want the list, same bar as the sibling serverName/credentialsId dropdowns
+                    return new StandardListBoxModel().includeEmptyValue();
+                }
+            }
             List<GitLabServer> gitLabServers = GitLabServers.get().getServers();
             if (gitLabServers.size() == 0) {
                 return new StandardListBoxModel().includeEmptyValue();
@@ -905,22 +1446,22 @@ public class GitLabSCMSource extends AbstractGitSCMSource {
             try {
                 GitLabApi gitLabApi;
                 if (serverName.equals("")) {
-                    gitLabApi = apiBuilder(context, gitLabServers.get(0).getName());
+                    gitLabApi = apiBuilder(context, gitLabServers.get(0).getName(), credentialsId);
                 } else {
-                    gitLabApi = apiBuilder(context, serverName);
+                    gitLabApi = apiBuilder(context, serverName, credentialsId);
                 }
 
                 if (projectOwner.equals("")) {
                     return new StandardListBoxModel().includeEmptyValue();
                 }
                 try {
-                    for (Project p : gitLabApi
-                            .getProjectApi()
-                            .getUserProjects(projectOwner, new ProjectFilter().withOwned(true))) {
+                    for (Project p : gitLabApi.getGroupApi().getProjects(projectOwner)) {
                         result.add(p.getPathWithNamespace());
                     }
                 } catch (GitLabApiException e) {
-                    for (Project p : gitLabApi.getGroupApi().getProjects(projectOwner)) {
+                    for (Project p : gitLabApi
+                            .getProjectApi()
+                            .getUserProjects(projectOwner, new ProjectFilter().withOwned(true))) {
                         result.add(p.getPathWithNamespace());
                     }
                 }
