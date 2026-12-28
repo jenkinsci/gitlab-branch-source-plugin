@@ -5,19 +5,17 @@ import com.cloudbees.plugins.credentials.CredentialsScope;
 import hudson.model.AbstractProject;
 import hudson.tasks.BuildStepDescriptor;
 import hudson.tasks.Builder;
-import org.junit.ClassRule;
-import org.junit.Test;
+import org.junit.jupiter.api.Test;
 import org.jvnet.hudson.test.JenkinsRule;
 import org.jvnet.hudson.test.TestExtension;
+import org.jvnet.hudson.test.junit.jupiter.WithJenkins;
 import org.kohsuke.stapler.DataBoundConstructor;
 
-public class GroupAccessTokenImplTest {
-
-    @ClassRule
-    public static JenkinsRule j = new JenkinsRule();
+@WithJenkins
+class GroupAccessTokenImplTest {
 
     @Test
-    public void configRoundtrip() throws Exception {
+    void configRoundtrip(JenkinsRule j) throws Exception {
         GroupAccessTokenImpl expected =
                 new GroupAccessTokenImpl(CredentialsScope.GLOBAL, "magic-id", "configRoundtrip");
         expected.setToken("sAf_Xasnou47yxoAsC");

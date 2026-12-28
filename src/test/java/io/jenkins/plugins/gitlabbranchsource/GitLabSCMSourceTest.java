@@ -62,18 +62,21 @@ import org.gitlab4j.api.models.MergeRequest;
 import org.gitlab4j.api.models.Project;
 import org.gitlab4j.models.Constants.MergeRequestState;
 import org.jenkinsci.plugins.workflow.multibranch.WorkflowMultiBranchProject;
-import org.junit.After;
-import org.junit.Before;
-import org.junit.ClassRule;
-import org.junit.Test;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 import org.jvnet.hudson.test.Issue;
 import org.jvnet.hudson.test.JenkinsRule;
 import org.jvnet.hudson.test.MockAuthorizationStrategy;
+import org.jvnet.hudson.test.junit.jupiter.WithJenkins;
 import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
-public class GitLabSCMSourceTest {
+@WithJenkins
+class GitLabSCMSourceTest {
 
     private static final String SERVER = "server";
     private static final String PROJECT_NAME = "project";
@@ -84,15 +87,27 @@ public class GitLabSCMSourceTest {
     private static final String PROJECT_PATH = "acme-group/billing-service";
     private static final String CREDENTIALS_ID = "some-pat";
 
-    @ClassRule
-    public static JenkinsRule j = new JenkinsRule();
+    private static JenkinsRule j;
+
+    @BeforeAll
+    static void setUp(JenkinsRule rule) {
+        j = rule;
+    }
+
+    @AfterAll
+    static void tearDownJenkins() throws Exception {
+        if (j != null) {
+            j.after();
+            j = null;
+        }
+    }
 
     private MockedStatic<GitLabHelper> utilities;
 
     private MockedConstruction<Sleeper> sleeperMockedConstruction;
 
-    @Before
-    public void setUp() {
+    @BeforeEach
+    void setUp() {
         utilities = Mockito.mockStatic(GitLabHelper.class);
         sleeperMockedConstruction = Mockito.mockConstruction(Sleeper.class);
         j.jenkins.setSecurityRealm(j.createDummySecurityRealm());
@@ -100,14 +115,14 @@ public class GitLabSCMSourceTest {
                 new MockAuthorizationStrategy().grant(Jenkins.READ).everywhere().to(LOW_PRIV_USER, AUTHORIZED_USER));
     }
 
-    @After
-    public void tearDown() {
+    @AfterEach
+    void tearDown() {
         utilities.close();
         sleeperMockedConstruction.close();
     }
 
     @Test
-    public void failToGetGitlabProject() throws GitLabApiException {
+    void failToGetGitlabProject() throws GitLabApiException {
         GitLabApi gitLabApi = Mockito.mock(GitLabApi.class);
         ProjectApi projectApi = Mockito.mock(ProjectApi.class);
         Mockito.when(gitLabApi.getProjectApi()).thenReturn(projectApi);
@@ -120,7 +135,7 @@ public class GitLabSCMSourceTest {
     }
 
     @Test
-    public void failToRetrieve() throws GitLabApiException, IOException {
+    void failToRetrieve() throws GitLabApiException, IOException {
         GitLabApi gitLabApi = Mockito.mock(GitLabApi.class);
         ProjectApi projectApi = Mockito.mock(ProjectApi.class);
         SCMSourceOwner owner = Mockito.mock(SCMSourceOwner.class);
@@ -154,7 +169,7 @@ public class GitLabSCMSourceTest {
     }
 
     @Test
-    public void failedHeadEnumerationSavesTimestampAndSuccessfulRetryKeepsDigestStable() throws Exception {
+    void failedHeadEnumerationSavesTimestampAndSuccessfulRetryKeepsDigestStable() throws Exception {
         GitLabApi gitLabApi = Mockito.mock(GitLabApi.class);
         ProjectApi projectApi = Mockito.mock(ProjectApi.class);
         RepositoryApi repositoryApi = Mockito.mock(RepositoryApi.class);
@@ -196,7 +211,7 @@ public class GitLabSCMSourceTest {
     }
 
     @Test
-    public void retrieveMRWithEmptyProjectSettings() throws GitLabApiException, IOException, InterruptedException {
+    void retrieveMRWithEmptyProjectSettings() throws GitLabApiException, IOException, InterruptedException {
         GitLabApi gitLabApi = Mockito.mock(GitLabApi.class);
         ProjectApi projectApi = Mockito.mock(ProjectApi.class);
         RepositoryApi repoApi = Mockito.mock(RepositoryApi.class);
@@ -268,7 +283,7 @@ public class GitLabSCMSourceTest {
     }
 
     @Test
-    public void retrieveMergeRequestsReusesTargetBranchRevision() throws Exception {
+    void retrieveMergeRequestsReusesTargetBranchRevision() throws Exception {
         try (MockedStatic<Executors> executors = mockSynchronousExecutors()) {
             MergeRequestFixture fixture = new MergeRequestFixture(
                     List.of(mergeRequest(3, "dev"), mergeRequest(2, "dev"), mergeRequest(1, "master")));
@@ -295,7 +310,7 @@ public class GitLabSCMSourceTest {
     }
 
     @Test
-    public void retrieveScopedToMergeRequestsOnlyInspectsThose() throws Exception {
+    void retrieveScopedToMergeRequestsOnlyInspectsThose() throws Exception {
         try (MockedStatic<Executors> executors = mockSynchronousExecutors()) {
             MergeRequestFixture fixture = new MergeRequestFixture(
                     List.of(mergeRequest(3, "dev"), mergeRequest(2, "dev"), mergeRequest(1, "master")));
@@ -328,7 +343,7 @@ public class GitLabSCMSourceTest {
     }
 
     @Test
-    public void retrieveFailsOnRateLimitInsteadOfSkippingMergeRequests() throws Exception {
+    void retrieveFailsOnRateLimitInsteadOfSkippingMergeRequests() throws Exception {
         try (MockedStatic<Executors> executors = mockSynchronousExecutors()) {
             MergeRequestFixture fixture =
                     new MergeRequestFixture(List.of(mergeRequest(2, "dev"), mergeRequest(1, "dev")));
@@ -349,7 +364,7 @@ public class GitLabSCMSourceTest {
     }
 
     @Test
-    public void retrieveStillSkipsMergeRequestsWhoseTargetBranchLookupFails() throws Exception {
+    void retrieveStillSkipsMergeRequestsWhoseTargetBranchLookupFails() throws Exception {
         try (MockedStatic<Executors> executors = mockSynchronousExecutors()) {
             MergeRequestFixture fixture =
                     new MergeRequestFixture(List.of(mergeRequest(2, "dev"), mergeRequest(1, "dev")));
@@ -433,7 +448,7 @@ public class GitLabSCMSourceTest {
     }
 
     @Test
-    public void testGetMembersWithNoRetries() throws GitLabApiException {
+    void testGetMembersWithNoRetries() throws GitLabApiException {
         GitLabApi gitLabApi = Mockito.mock(GitLabApi.class);
         ProjectApi projectApi = Mockito.mock(ProjectApi.class);
         Mockito.when(gitLabApi.getProjectApi()).thenReturn(projectApi);
@@ -456,7 +471,7 @@ public class GitLabSCMSourceTest {
     }
 
     @Test
-    public void testGetMembersWithAllRetries() throws GitLabApiException, InterruptedException {
+    void testGetMembersWithAllRetries() throws GitLabApiException, InterruptedException {
         GitLabApi gitLabApi = Mockito.mock(GitLabApi.class);
         ProjectApi projectApi = Mockito.mock(ProjectApi.class);
         Mockito.when(gitLabApi.getProjectApi()).thenReturn(projectApi);
@@ -483,7 +498,7 @@ public class GitLabSCMSourceTest {
     }
 
     @Test
-    public void testGetMembersWithSomeRetries() throws GitLabApiException, InterruptedException {
+    void testGetMembersWithSomeRetries() throws GitLabApiException, InterruptedException {
         GitLabApi gitLabApi = Mockito.mock(GitLabApi.class);
         ProjectApi projectApi = Mockito.mock(ProjectApi.class);
         Mockito.when(gitLabApi.getProjectApi()).thenReturn(projectApi);
@@ -517,7 +532,7 @@ public class GitLabSCMSourceTest {
 
     @Issue("SECURITY-3954")
     @Test
-    public void doFillProjectPathItemsDeniesUserWithoutManagePermissionWhenNoItemContext() {
+    void doFillProjectPathItemsDeniesUserWithoutManagePermissionWhenNoItemContext() {
         stubApiBuilderWithProject();
         GitLabSCMSource.DescriptorImpl descriptor =
                 (GitLabSCMSource.DescriptorImpl) j.jenkins.getDescriptorOrDie(GitLabSCMSource.class);
@@ -533,7 +548,7 @@ public class GitLabSCMSourceTest {
 
     @Issue("SECURITY-3954")
     @Test
-    public void doFillXxxItemsAllDenyUserWithOnlyItemReadOnTheJob() throws IOException {
+    void doFillXxxItemsAllDenyUserWithOnlyItemReadOnTheJob() throws IOException {
         stubApiBuilderWithProject();
         ((MockAuthorizationStrategy) j.jenkins.getAuthorizationStrategy())
                 .grant(Item.READ)
@@ -564,7 +579,7 @@ public class GitLabSCMSourceTest {
     }
 
     @Test
-    public void doFillProjectPathItemsAllowsUserWithCredentialsViewPermission() throws IOException {
+    void doFillProjectPathItemsAllowsUserWithCredentialsViewPermission() throws IOException {
         stubApiBuilderWithProject();
         ((MockAuthorizationStrategy) j.jenkins.getAuthorizationStrategy())
                 .grant(Item.READ, Item.EXTENDED_READ)

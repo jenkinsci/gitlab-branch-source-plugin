@@ -1,8 +1,8 @@
 package io.jenkins.plugins.gitlabbranchsource;
 
-import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertNotNull;
-import static org.junit.Assert.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.clearInvocations;
@@ -33,21 +33,33 @@ import org.gitlab4j.api.RepositoryApi;
 import org.gitlab4j.api.models.Branch;
 import org.gitlab4j.api.models.Commit;
 import org.gitlab4j.api.models.Project;
-import org.junit.ClassRule;
-import org.junit.Test;
-import org.junit.runner.RunWith;
-import org.junit.runners.Parameterized;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.jvnet.hudson.test.JenkinsRule;
+import org.jvnet.hudson.test.junit.jupiter.WithJenkins;
 import org.mockito.MockedStatic;
 
-@RunWith(Parameterized.class)
-public class GitLabSCMSourceRetrievalTest {
+@WithJenkins
+class GitLabSCMSourceRetrievalTest {
 
-    @ClassRule
-    public static JenkinsRule j = new JenkinsRule();
+    private static JenkinsRule j;
 
-    @Parameterized.Parameters(name = "{0}")
-    public static Object[][] retrievals() {
+    @BeforeAll
+    static void setUp(JenkinsRule rule) {
+        j = rule;
+    }
+
+    @AfterAll
+    static void tearDown() throws Exception {
+        if (j != null) {
+            j.after();
+            j = null;
+        }
+    }
+
+    static Object[][] retrievals() {
         return new Object[][] {
             {"heads", (Retrieval) source -> source.retrieve(null, SCMHeadObserver.collect(), null, TaskListener.NULL), 1
             },
@@ -62,16 +74,10 @@ public class GitLabSCMSourceRetrievalTest {
         };
     }
 
-    private final Retrieval retrieval;
-    private final int successfulSaves;
-
-    public GitLabSCMSourceRetrievalTest(String name, Retrieval retrieval, int successfulSaves) {
-        this.retrieval = retrieval;
-        this.successfulSaves = successfulSaves;
-    }
-
-    @Test
-    public void successfulRetrievalDoesNotChangeSourceDigest() throws Exception {
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("retrievals")
+    void successfulRetrievalDoesNotChangeSourceDigest(String name, Retrieval retrieval, int successfulSaves)
+            throws Exception {
         GitLabApi api = mockApi();
         GitLabSCMSource source = newSource();
         SCMSourceOwner owner = mock(SCMSourceOwner.class);
@@ -89,8 +95,10 @@ public class GitLabSCMSourceRetrievalTest {
         }
     }
 
-    @Test
-    public void failedProjectLookupStillSavesTimestampForJobDslRetry() throws Exception {
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("retrievals")
+    void failedProjectLookupStillSavesTimestampForJobDslRetry(String name, Retrieval retrieval, int successfulSaves)
+            throws Exception {
         GitLabApi api = mockApi();
         GitLabSCMSource source = newSource();
         SCMSourceOwner owner = mock(SCMSourceOwner.class);
@@ -116,8 +124,10 @@ public class GitLabSCMSourceRetrievalTest {
         }
     }
 
-    @Test
-    public void failedClientInitializationStillSavesTimestampForJobDslRetry() throws Exception {
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("retrievals")
+    void failedClientInitializationStillSavesTimestampForJobDslRetry(
+            String name, Retrieval retrieval, int successfulSaves) throws Exception {
         GitLabSCMSource source = newSource();
         SCMSourceOwner owner = mock(SCMSourceOwner.class);
         source.setOwner(owner);
@@ -128,8 +138,10 @@ public class GitLabSCMSourceRetrievalTest {
         verify(owner).save();
     }
 
-    @Test
-    public void successfulRetrievalPreservesLegacyTimestamp() throws Exception {
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("retrievals")
+    void successfulRetrievalPreservesLegacyTimestamp(String name, Retrieval retrieval, int successfulSaves)
+            throws Exception {
         GitLabApi api = mockApi();
         GitLabSCMSource source = newSource();
         source.setLastRetrieveTimestamp(1L);

@@ -1,7 +1,7 @@
 package io.jenkins.plugins.gitlabbranchsource;
 
-import static org.junit.Assert.assertNull;
-import static org.junit.Assert.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 
@@ -18,17 +18,20 @@ import org.gitlab4j.api.GitLabApiException;
 import org.gitlab4j.api.GroupApi;
 import org.gitlab4j.api.models.Group;
 import org.jenkinsci.plugins.workflow.multibranch.WorkflowMultiBranchProject;
-import org.junit.After;
-import org.junit.Before;
-import org.junit.ClassRule;
-import org.junit.Test;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 import org.jvnet.hudson.test.Issue;
 import org.jvnet.hudson.test.JenkinsRule;
 import org.jvnet.hudson.test.MockAuthorizationStrategy;
+import org.jvnet.hudson.test.junit.jupiter.WithJenkins;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
-public class GitLabSCMNavigatorTest {
+@WithJenkins
+class GitLabSCMNavigatorTest {
 
     private static final String LOW_PRIV_USER = "lowpriv";
     private static final String AUTHORIZED_USER = "authorized";
@@ -36,27 +39,39 @@ public class GitLabSCMNavigatorTest {
     private static final String GROUP_NAME = "acme-group";
     private static final String CREDENTIALS_ID = "some-pat";
 
-    @ClassRule
-    public static JenkinsRule j = new JenkinsRule();
+    private static JenkinsRule j;
 
     private MockedStatic<GitLabHelper> utilities;
 
-    @Before
-    public void setUp() {
+    @BeforeAll
+    static void setUp(JenkinsRule rule) {
+        j = rule;
+    }
+
+    @AfterAll
+    static void tearDownJenkins() throws Exception {
+        if (j != null) {
+            j.after();
+            j = null;
+        }
+    }
+
+    @BeforeEach
+    void setUp() {
         utilities = Mockito.mockStatic(GitLabHelper.class);
         j.jenkins.setSecurityRealm(j.createDummySecurityRealm());
         j.jenkins.setAuthorizationStrategy(
                 new MockAuthorizationStrategy().grant(Jenkins.READ).everywhere().to(LOW_PRIV_USER, AUTHORIZED_USER));
     }
 
-    @After
-    public void tearDown() {
+    @AfterEach
+    void tearDown() {
         utilities.close();
     }
 
     @Issue("SECURITY-3954")
     @Test
-    public void doCheckProjectOwnerDeniesUserWithoutManagePermissionWhenNoItemContext() {
+    void doCheckProjectOwnerDeniesUserWithoutManagePermissionWhenNoItemContext() {
         stubApiBuilderWithGroup();
 
         FormValidation actual;
@@ -70,7 +85,7 @@ public class GitLabSCMNavigatorTest {
 
     @Issue("SECURITY-3954")
     @Test
-    public void doCheckProjectOwnerDeniesUserWithOnlyItemReadOnTheJob() throws Exception {
+    void doCheckProjectOwnerDeniesUserWithOnlyItemReadOnTheJob() throws Exception {
         stubApiBuilderWithGroup();
         ((MockAuthorizationStrategy) j.jenkins.getAuthorizationStrategy())
                 .grant(Item.READ)
@@ -89,7 +104,7 @@ public class GitLabSCMNavigatorTest {
     }
 
     @Test
-    public void doCheckProjectOwnerAllowsUserWithCredentialsViewPermission() throws Exception {
+    void doCheckProjectOwnerAllowsUserWithCredentialsViewPermission() throws Exception {
         stubApiBuilderWithGroup();
         ((MockAuthorizationStrategy) j.jenkins.getAuthorizationStrategy())
                 .grant(Item.READ, Item.EXTENDED_READ)

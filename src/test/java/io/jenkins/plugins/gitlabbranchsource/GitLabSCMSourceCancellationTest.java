@@ -1,10 +1,10 @@
 package io.jenkins.plugins.gitlabbranchsource;
 
-import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertFalse;
-import static org.junit.Assert.assertNull;
-import static org.junit.Assert.assertThrows;
-import static org.junit.Assert.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.anyString;
 import static org.mockito.Mockito.doAnswer;
@@ -43,17 +43,33 @@ import org.gitlab4j.api.models.Commit;
 import org.gitlab4j.api.models.MergeRequest;
 import org.gitlab4j.api.models.Project;
 import org.gitlab4j.models.Constants.MergeRequestState;
-import org.junit.ClassRule;
-import org.junit.Test;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
 import org.jvnet.hudson.test.JenkinsRule;
+import org.jvnet.hudson.test.junit.jupiter.WithJenkins;
 import org.mockito.MockedStatic;
 
-public class GitLabSCMSourceCancellationTest {
-    @ClassRule
-    public static JenkinsRule j = new JenkinsRule();
+@WithJenkins
+class GitLabSCMSourceCancellationTest {
+
+    private static JenkinsRule j;
+
+    @BeforeAll
+    static void setUp(JenkinsRule rule) {
+        j = rule;
+    }
+
+    @AfterAll
+    static void tearDown() throws Exception {
+        if (j != null) {
+            j.after();
+            j = null;
+        }
+    }
 
     @Test
-    public void cancellationSavesOwnerWhenClientCleanupRestoresInterruption() throws Exception {
+    void cancellationSavesOwnerWhenClientCleanupRestoresInterruption() throws Exception {
         for (boolean heads : new boolean[] {true, false}) {
             GitLabSCMSource source = source();
             Project project = new Project().withId(42L);
@@ -74,8 +90,8 @@ public class GitLabSCMSourceCancellationTest {
             SCMSourceOwner owner = source.getOwner();
             doAnswer(invocation -> {
                         assertFalse(
-                                "Metadata saving must not inherit the cleanup interrupt flag",
-                                Thread.currentThread().isInterrupted());
+                                Thread.currentThread().isInterrupted(),
+                                "Metadata saving must not inherit the cleanup interrupt flag");
                         return null;
                     })
                     .when(owner)
@@ -98,7 +114,7 @@ public class GitLabSCMSourceCancellationTest {
     }
 
     @Test
-    public void cancellationBetweenProjectLookupAndPublicationDoesNotChangeSavedMetadata() throws Exception {
+    void cancellationBetweenProjectLookupAndPublicationDoesNotChangeSavedMetadata() throws Exception {
         for (boolean heads : new boolean[] {true, false}) {
             for (boolean timeout : new boolean[] {true, false}) {
                 GitLabSCMSource source = source();
@@ -152,7 +168,7 @@ public class GitLabSCMSourceCancellationTest {
     }
 
     @Test
-    public void cancelledMergeRequestLoopDoesNotOverwriteMetadataFromNextScan() throws Exception {
+    void cancelledMergeRequestLoopDoesNotOverwriteMetadataFromNextScan() throws Exception {
         GitLabSCMSource source = source();
         source.setTraits(List.of(new OriginMergeRequestDiscoveryTrait(1)));
         Project project = new Project().withId(42L).withWebUrl("https://gitlab.example/group/project");
@@ -202,7 +218,7 @@ public class GitLabSCMSourceCancellationTest {
     }
 
     @Test
-    public void cancellationClosesObserverAdmissionBeforeInterruptingWorker() throws Exception {
+    void cancellationClosesObserverAdmissionBeforeInterruptingWorker() throws Exception {
         GitLabSCMSource source = source();
         Project project = new Project().withId(42L).withWebUrl("https://gitlab.example/group/project");
         GitLabApi api = api(project);
@@ -252,7 +268,7 @@ public class GitLabSCMSourceCancellationTest {
                                         .getCause()
                                 instanceof InterruptedException);
                 assertTrue(interrupted.get());
-                assertFalse("A callback must not start after cancellation interrupts the worker", observed.get());
+                assertFalse(observed.get(), "A callback must not start after cancellation interrupts the worker");
             } finally {
                 releaseProbe.countDown();
             }

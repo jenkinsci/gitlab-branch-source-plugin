@@ -19,9 +19,9 @@ import jenkins.scm.api.mixin.ChangeRequestCheckoutStrategy;
 import jenkins.scm.api.trait.SCMHeadFilter;
 import jenkins.scm.api.trait.SCMSourceRequest;
 import org.gitlab4j.api.models.MergeRequest;
-import org.junit.Test;
+import org.junit.jupiter.api.Test;
 
-public class BranchDiscoveryTraitTest {
+class BranchDiscoveryTraitTest {
     private GitLabSCMSourceContext context(int strategy, String regex) {
         BranchDiscoveryTrait trait = new BranchDiscoveryTrait(strategy);
         trait.setBranchesAlwaysIncludedRegex(regex);
@@ -45,7 +45,7 @@ public class BranchDiscoveryTraitTest {
     }
 
     @Test
-    public void explicitBranchesUseFullCaseSensitiveRegexMatches() throws Exception {
+    void explicitBranchesUseFullCaseSensitiveRegexMatches() throws Exception {
         GitLabSCMSourceContext context = context(4, " main|release/.* ");
         assertTrue(context.wantBranches());
         assertFalse(context.wantMRs());
@@ -63,7 +63,7 @@ public class BranchDiscoveryTraitTest {
     }
 
     @Test
-    public void missingOrBlankRegexExcludesAllExplicitBranches() throws Exception {
+    void missingOrBlankRegexExcludesAllExplicitBranches() throws Exception {
         for (String regex : new String[] {null, "", "  "}) {
             try (GitLabSCMSourceRequest request = request(context(4, regex))) {
                 assertTrue(request.isExcluded(new BranchSCMHead("main")));
@@ -72,7 +72,7 @@ public class BranchDiscoveryTraitTest {
     }
 
     @Test
-    public void regexChangesInvalidateCompiledPattern() {
+    void regexChangesInvalidateCompiledPattern() {
         BranchDiscoveryTrait trait = new BranchDiscoveryTrait(4);
         trait.setBranchesAlwaysIncludedRegex("main");
         assertTrue(trait.getBranchesAlwaysIncludedRegexPattern().matcher("main").matches());
@@ -94,7 +94,7 @@ public class BranchDiscoveryTraitTest {
     }
 
     @Test
-    public void branchFiltersPreserveSeparateMergeRequestAndTagDiscovery() throws Exception {
+    void branchFiltersPreserveSeparateMergeRequestAndTagDiscovery() throws Exception {
         for (int strategy : new int[] {1, 2, 3, 4}) {
             GitLabSCMSourceContext context = context(strategy, null);
             new OriginMergeRequestDiscoveryTrait(1).decorateContext(context);
@@ -120,7 +120,7 @@ public class BranchDiscoveryTraitTest {
     }
 
     @Test
-    public void excludeOriginMergeRequestsIgnoresForksAndOtherBranches() throws Exception {
+    void excludeOriginMergeRequestsIgnoresForksAndOtherBranches() throws Exception {
         GitLabSCMSourceContext context = context(1, null);
         assertTrue(context.wantOriginMRs());
         try (GitLabSCMSourceRequest request = request(context, mr(1L, "feature"), mr(2L, "fork"))) {
@@ -134,7 +134,7 @@ public class BranchDiscoveryTraitTest {
     }
 
     @Test
-    public void onlyOriginMergeRequestsPreservesLegacyFiltering() throws Exception {
+    void onlyOriginMergeRequestsPreservesLegacyFiltering() throws Exception {
         GitLabSCMSourceContext context = context(2, null);
         assertTrue(context.wantOriginMRs());
         // Strategy 2 preserves legacy behavior: any different origin MR excludes the branch.
@@ -160,7 +160,7 @@ public class BranchDiscoveryTraitTest {
     }
 
     @Test
-    public void regexOverridesBothMergeRequestFilters() throws Exception {
+    void regexOverridesBothMergeRequestFilters() throws Exception {
         for (int strategy : new int[] {1, 2}) {
             try (GitLabSCMSourceRequest request = request(context(strategy, "main"), mr(1L, "main"), mr(1L, "other"))) {
                 assertFalse(request.isExcluded(new BranchSCMHead("main")));
@@ -172,7 +172,7 @@ public class BranchDiscoveryTraitTest {
     }
 
     @Test
-    public void existingFiltersIgnoreOtherSourceRequestTypes() throws Exception {
+    void existingFiltersIgnoreOtherSourceRequestTypes() throws Exception {
         SCMSourceRequest request = mock(SCMSourceRequest.class);
         for (SCMHeadFilter filter : List.of(
                 new BranchDiscoveryTrait.ExcludeOriginMRBranchesSCMHeadFilter(null),
@@ -182,7 +182,7 @@ public class BranchDiscoveryTraitTest {
     }
 
     @Test
-    public void existingStrategyIdsAndLegacyBitFlagsArePreserved() throws Exception {
+    void existingStrategyIdsAndLegacyBitFlagsArePreserved() throws Exception {
         assertEquals(
                 List.of("1", "2", "4", "3"),
                 new BranchDiscoveryTrait.DescriptorImpl()
