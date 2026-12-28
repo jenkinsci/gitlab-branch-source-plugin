@@ -44,20 +44,9 @@
       <dependency>
         <groupId>io.jenkins.tools.bom</groupId>
         <artifactId>bom-${jenkins.baseline}.x</artifactId>
-        <version>5804.v80587a_38d937</version>
+        <version>5983.v443959746f1f</version>
         <type>pom</type>
         <scope>import</scope>
-      </dependency>
-      <!-- TODO Remove once in BOM -->
-      <dependency>
-        <groupId>io.jenkins.plugins</groupId>
-        <artifactId>gitlab-api</artifactId>
-        <version>6.2.0-111.vf174d6b_8c12e</version>
-      </dependency>
-      <dependency>
-        <groupId>org.jenkins-ci.plugins</groupId>
-        <artifactId>credentials</artifactId>
-        <version>1480.v2246fd131e83</version>
       </dependency>
     </dependencies>
   </dependencyManagement>
