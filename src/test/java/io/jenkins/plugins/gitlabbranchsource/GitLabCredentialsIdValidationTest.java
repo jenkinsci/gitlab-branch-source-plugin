@@ -1,17 +1,21 @@
 package io.jenkins.plugins.gitlabbranchsource;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.cloudbees.hudson.plugins.folder.Folder;
 import com.cloudbees.plugins.credentials.CredentialsProvider;
 import com.cloudbees.plugins.credentials.CredentialsScope;
+import com.cloudbees.plugins.credentials.CredentialsStore;
 import com.cloudbees.plugins.credentials.SystemCredentialsProvider;
 import com.cloudbees.plugins.credentials.domains.Domain;
 import com.cloudbees.plugins.credentials.domains.HostnameSpecification;
 import com.cloudbees.plugins.credentials.impl.BaseStandardCredentials;
 import com.cloudbees.plugins.credentials.impl.UsernamePasswordCredentialsImpl;
 import hudson.model.Item;
+import hudson.model.ModelObject;
 import hudson.model.User;
 import hudson.security.ACL;
 import hudson.security.ACLContext;
@@ -46,6 +50,8 @@ class GitLabCredentialsIdValidationTest {
     private static final String DOMAIN_MISMATCH_ID = "domain-mismatch-cred";
     private static final String UNSUPPORTED_CRED_ID = "unsupported-cred";
     private static final String MISSING_CRED_ID = "does-not-exist";
+    private static final String LOCAL_PROJECT_CRED_ID = "local-project-cred";
+    private static final String OTHER_FOLDER_CRED_ID = "other-folder-cred";
 
     private static final String MANAGER_USER = "manager";
     private static final String EXTENDED_READ_USER = "extended-reader";
@@ -167,6 +173,42 @@ class GitLabCredentialsIdValidationTest {
             // Without Item.EXTENDED_READ or CredentialsProvider.USE_ITEM when context != null
             assertOkForBothDescriptors(project, LOW_PRIV_USER, SERVER_NAME, value);
         }
+    }
+
+    @Test
+    void locallyStoredItemGroupCredentialsAreResolvedAndScopedToTheirOwner() throws Exception {
+        CredentialsStore projectStore = findLocalStore(project);
+        assertNotNull(projectStore, "Expected a local credentials store for the multibranch project");
+        PersonalAccessTokenImpl localPat =
+                new PersonalAccessTokenImpl(CredentialsScope.GLOBAL, LOCAL_PROJECT_CRED_ID, "Local project PAT");
+        localPat.setToken("glpat-local-project");
+        projectStore.addCredentials(Domain.global(), localPat);
+
+        Folder otherFolder = r.createProject(Folder.class, "other-folder");
+        CredentialsStore otherFolderStore = findLocalStore(otherFolder);
+        assertNotNull(otherFolderStore, "Expected a local credentials store for the other folder");
+        PersonalAccessTokenImpl otherFolderPat =
+                new PersonalAccessTokenImpl(CredentialsScope.GLOBAL, OTHER_FOLDER_CRED_ID, "Other folder PAT");
+        otherFolderPat.setToken("glpat-other-folder");
+        otherFolderStore.addCredentials(Domain.global(), otherFolderPat);
+
+        // Credentials stored directly in the WorkflowMultiBranchProject (an ItemGroup) must be found
+        assertOkForBothDescriptors(project, EXTENDED_READ_USER, SERVER_NAME, LOCAL_PROJECT_CRED_ID);
+        assertOkForBothDescriptors(project, USE_ITEM_USER, SERVER_NAME, LOCAL_PROJECT_CRED_ID);
+
+        // Credentials stored in an unrelated folder must NOT be visible to this project or at global scope
+        assertErrorForBothDescriptors(project, EXTENDED_READ_USER, SERVER_NAME, OTHER_FOLDER_CRED_ID);
+        assertErrorForBothDescriptors(null, MANAGER_USER, SERVER_NAME, LOCAL_PROJECT_CRED_ID);
+        assertErrorForBothDescriptors(null, MANAGER_USER, SERVER_NAME, OTHER_FOLDER_CRED_ID);
+    }
+
+    private static CredentialsStore findLocalStore(ModelObject context) {
+        for (CredentialsStore store : CredentialsProvider.lookupStores(context)) {
+            if (store.getContext() == context) {
+                return store;
+            }
+        }
+        return null;
     }
 
     @Test

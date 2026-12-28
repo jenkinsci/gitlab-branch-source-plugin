@@ -23,6 +23,7 @@ import hudson.Util;
 import hudson.console.HyperlinkNote;
 import hudson.model.Action;
 import hudson.model.Item;
+import hudson.model.ItemGroup;
 import hudson.model.Queue;
 import hudson.model.TaskListener;
 import hudson.security.ACL;
@@ -83,6 +84,7 @@ import org.kohsuke.stapler.DataBoundConstructor;
 import org.kohsuke.stapler.DataBoundSetter;
 import org.kohsuke.stapler.QueryParameter;
 import org.kohsuke.stapler.verb.POST;
+import org.springframework.security.core.Authentication;
 
 public class GitLabSCMNavigator extends SCMNavigator {
 
@@ -574,17 +576,22 @@ public class GitLabSCMNavigator extends SCMNavigator {
             CredentialsMatcher matcher = CredentialsMatchers.allOf(
                     CredentialsMatchers.withId(value),
                     CredentialsMatchers.anyOf(GitClient.CREDENTIALS_MATCHER, GitLabServer.CREDENTIALS_MATCHER));
-            ListBoxModel credentials = context == null
-                    ? CredentialsProvider.listCredentialsInItemGroup(
-                            StandardCredentials.class, Jenkins.get(), ACL.SYSTEM2, domainRequirements, matcher)
-                    : CredentialsProvider.listCredentialsInItem(
-                            StandardCredentials.class,
-                            context,
-                            context instanceof Queue.Task
-                                    ? ((Queue.Task) context).getDefaultAuthentication2()
-                                    : ACL.SYSTEM2,
-                            domainRequirements,
-                            matcher);
+            ListBoxModel credentials;
+            if (context == null) {
+                credentials = CredentialsProvider.listCredentialsInItemGroup(
+                        StandardCredentials.class, Jenkins.get(), ACL.SYSTEM2, domainRequirements, matcher);
+            } else {
+                Authentication authentication = context instanceof Queue.Task
+                        ? ((Queue.Task) context).getDefaultAuthentication2()
+                        : ACL.SYSTEM2;
+                if (context instanceof ItemGroup<?> group) {
+                    credentials = CredentialsProvider.listCredentialsInItemGroup(
+                            StandardCredentials.class, group, authentication, domainRequirements, matcher);
+                } else {
+                    credentials = CredentialsProvider.listCredentialsInItem(
+                            StandardCredentials.class, context, authentication, domainRequirements, matcher);
+                }
+            }
             if (credentials.isEmpty()) {
                 return FormValidation.error(Messages.GitLabSCMNavigator_selectedCredentialsMissing());
             }
