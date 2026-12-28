@@ -1,6 +1,6 @@
 package io.jenkins.plugins.gitlabbranchsource;
 
-import static org.junit.Assert.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.nullable;
@@ -31,16 +31,15 @@ import org.gitlab4j.api.models.Project;
 import org.gitlab4j.api.models.SharedGroup;
 import org.gitlab4j.api.webhook.EventProject;
 import org.gitlab4j.api.webhook.PushEvent;
-import org.junit.Before;
-import org.junit.ClassRule;
-import org.junit.Test;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 import org.jvnet.hudson.test.JenkinsRule;
+import org.jvnet.hudson.test.junit.jupiter.WithJenkins;
 import org.mockito.MockedStatic;
 
-public class GitLabSCMNavigatorEventTest {
-
-    @ClassRule
-    public static JenkinsRule j = new JenkinsRule();
+@WithJenkins
+class GitLabSCMNavigatorEventTest {
 
     private static final String KNOWN = "grp/sub/proj";
 
@@ -49,8 +48,11 @@ public class GitLabSCMNavigatorEventTest {
     private ProjectApi projectApi;
     private GitLabSCMNavigator navigator;
 
-    @Before
-    public void setUp() throws Exception {
+    @BeforeAll
+    static void setUpJenkins(JenkinsRule rule) {}
+
+    @BeforeEach
+    void setUp() throws Exception {
         api = mock(GitLabApi.class);
         groupApi = mock(GroupApi.class);
         projectApi = mock(ProjectApi.class);
@@ -73,7 +75,7 @@ public class GitLabSCMNavigatorEventTest {
     }
 
     @Test
-    public void eventForKnownProjectFetchesOnlyThatProject() throws Exception {
+    void eventForKnownProjectFetchesOnlyThatProject() throws Exception {
         RecordingObserver observer = new RecordingObserver();
         try (MockedStatic<GitLabHelper> helper = mockStatic(GitLabHelper.class, CALLS_REAL_METHODS)) {
             helper.when(() -> GitLabHelper.apiBuilder(any(), any(), nullable(String.class)))
@@ -86,7 +88,7 @@ public class GitLabSCMNavigatorEventTest {
     }
 
     @Test
-    public void eventForUnknownProjectFallsBackToListing() throws Exception {
+    void eventForUnknownProjectFallsBackToListing() throws Exception {
         RecordingObserver observer = new RecordingObserver();
         try (MockedStatic<GitLabHelper> helper = mockStatic(GitLabHelper.class, CALLS_REAL_METHODS)) {
             helper.when(() -> GitLabHelper.apiBuilder(any(), any(), nullable(String.class)))
@@ -99,7 +101,7 @@ public class GitLabSCMNavigatorEventTest {
     }
 
     @Test
-    public void fullScanStillListsAllProjects() throws Exception {
+    void fullScanStillListsAllProjects() throws Exception {
         RecordingObserver observer = new RecordingObserver();
         try (MockedStatic<GitLabHelper> helper = mockStatic(GitLabHelper.class, CALLS_REAL_METHODS)) {
             helper.when(() -> GitLabHelper.apiBuilder(any(), any(), nullable(String.class)))
@@ -112,7 +114,7 @@ public class GitLabSCMNavigatorEventTest {
     }
 
     @Test
-    public void eventForKnownProjectNoLongerInScopeFallsBackToListing() throws Exception {
+    void eventForKnownProjectNoLongerInScopeFallsBackToListing() throws Exception {
         // previously discovered through subgroup discovery, which has since been disabled
         navigator.setTraits(List.of());
         // without subgroup discovery, GitLab only lists the group's direct projects
@@ -122,7 +124,7 @@ public class GitLabSCMNavigatorEventTest {
     }
 
     @Test
-    public void eventForKnownProjectNoLongerSharedFallsBackToListing() throws Exception {
+    void eventForKnownProjectNoLongerSharedFallsBackToListing() throws Exception {
         navigator.setTraits(List.of(new SharedProjectsDiscoveryTrait()));
         navigator.getNavigatorProjects().add("elsewhere/proj");
         when(projectApi.getProject("elsewhere/proj")).thenReturn(project("elsewhere/proj"));
@@ -130,7 +132,7 @@ public class GitLabSCMNavigatorEventTest {
     }
 
     @Test
-    public void eventForKnownSharedProjectFetchesOnlyThatProject() throws Exception {
+    void eventForKnownSharedProjectFetchesOnlyThatProject() throws Exception {
         navigator.setTraits(List.of(new SharedProjectsDiscoveryTrait()));
         navigator.getNavigatorProjects().add("elsewhere/proj");
         Project shared = project("elsewhere/proj");
@@ -149,7 +151,7 @@ public class GitLabSCMNavigatorEventTest {
     }
 
     @Test
-    public void eventForKnownProjectNoLongerAccessibleFallsBackToListing() throws Exception {
+    void eventForKnownProjectNoLongerAccessibleFallsBackToListing() throws Exception {
         navigator.getNavigatorProjects().add("grp/gone");
         doThrow(new GitLabApiException("404 Project Not Found", 404))
                 .when(projectApi)

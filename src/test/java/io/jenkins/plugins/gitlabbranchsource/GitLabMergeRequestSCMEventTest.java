@@ -9,9 +9,9 @@ import org.gitlab4j.api.webhook.ChangeContainer;
 import org.gitlab4j.api.webhook.EventProject;
 import org.gitlab4j.api.webhook.MergeRequestChanges;
 import org.gitlab4j.api.webhook.MergeRequestEvent;
-import org.junit.Test;
+import org.junit.jupiter.api.Test;
 
-public class GitLabMergeRequestSCMEventTest {
+class GitLabMergeRequestSCMEventTest {
 
     private MergeRequestEvent mrEvent(String state, String action) {
         MergeRequestEvent.ObjectAttributes attributes = new MergeRequestEvent.ObjectAttributes();
@@ -48,7 +48,7 @@ public class GitLabMergeRequestSCMEventTest {
     }
 
     @Test
-    public void describesSingleFieldChange() {
+    void describesSingleFieldChange() {
         MergeRequestEvent mrEvent = mrEvent("opened", "update");
         MergeRequestChanges changes = new MergeRequestChanges();
         changes.setTitle(change("old title", "new title"));
@@ -62,7 +62,7 @@ public class GitLabMergeRequestSCMEventTest {
     }
 
     @Test
-    public void describesMultipleFieldChanges() {
+    void describesMultipleFieldChanges() {
         MergeRequestEvent mrEvent = mrEvent("opened", "update");
         MergeRequestChanges changes = new MergeRequestChanges();
         changes.setTitle(change("old title", "new title"));
@@ -74,7 +74,7 @@ public class GitLabMergeRequestSCMEventTest {
     }
 
     @Test
-    public void describesPush() {
+    void describesPush() {
         MergeRequestEvent mrEvent = mrEvent("opened", "update");
         mrEvent.getObjectAttributes().setOldrev("abc123");
 
@@ -83,7 +83,7 @@ public class GitLabMergeRequestSCMEventTest {
     }
 
     @Test
-    public void describesPushAndFieldChanges() {
+    void describesPushAndFieldChanges() {
         MergeRequestEvent mrEvent = mrEvent("opened", "update");
         mrEvent.getObjectAttributes().setOldrev("abc123");
         MergeRequestChanges changes = new MergeRequestChanges();
@@ -95,7 +95,7 @@ public class GitLabMergeRequestSCMEventTest {
     }
 
     @Test
-    public void describesTargetBranchChange() {
+    void describesTargetBranchChange() {
         MergeRequestEvent mrEvent = mrEvent("opened", "update");
         MergeRequestChanges changes = new MergeRequestChanges();
         changes.set("target_branch", changeObj("main", "develop"));
@@ -106,7 +106,7 @@ public class GitLabMergeRequestSCMEventTest {
     }
 
     @Test
-    public void describesDraftStatusChange() {
+    void describesDraftStatusChange() {
         MergeRequestEvent mrEvent = mrEvent("opened", "update");
         MergeRequestChanges changes = new MergeRequestChanges();
         changes.set("draft", changeObj(true, false));
@@ -117,7 +117,7 @@ public class GitLabMergeRequestSCMEventTest {
     }
 
     @Test
-    public void fallsBackToRawActionForApprovalEvents() {
+    void fallsBackToRawActionForApprovalEvents() {
         MergeRequestEvent approval = mrEvent("opened", "approval");
         assertEquals(
                 "Merge request !123454 approval in project foo/bar",
@@ -130,7 +130,7 @@ public class GitLabMergeRequestSCMEventTest {
     }
 
     @Test
-    public void fallsBackToActionWhenNothingChanged() {
+    void fallsBackToActionWhenNothingChanged() {
         MergeRequestEvent mrEvent = mrEvent("opened", "approved");
 
         GitLabMergeRequestSCMEvent event = event(mrEvent);
@@ -138,7 +138,7 @@ public class GitLabMergeRequestSCMEventTest {
     }
 
     @Test
-    public void fallsBackToActionWhenStateMissing() {
+    void fallsBackToActionWhenStateMissing() {
         MergeRequestEvent mrEvent = mrEvent(null, "update");
 
         GitLabMergeRequestSCMEvent event = event(mrEvent);
@@ -148,7 +148,7 @@ public class GitLabMergeRequestSCMEventTest {
     }
 
     @Test
-    public void fallsBackToUpdatedWhenNothingIsKnown() {
+    void fallsBackToUpdatedWhenNothingIsKnown() {
         MergeRequestEvent mrEvent = mrEvent(null, null);
 
         GitLabMergeRequestSCMEvent event = event(mrEvent);

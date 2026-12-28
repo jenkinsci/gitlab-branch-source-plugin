@@ -1,12 +1,12 @@
 package io.jenkins.plugins.gitlabbranchsource;
 
-import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertFalse;
-import static org.junit.Assert.assertNotNull;
-import static org.junit.Assert.assertNotSame;
-import static org.junit.Assert.assertNull;
-import static org.junit.Assert.assertThrows;
-import static org.junit.Assert.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
@@ -51,22 +51,28 @@ import org.gitlab4j.api.models.Project;
 import org.jenkinsci.plugins.workflow.job.WorkflowJob;
 import org.jenkinsci.plugins.workflow.multibranch.SCMBinder;
 import org.jenkinsci.plugins.workflow.multibranch.WorkflowMultiBranchProject;
-import org.junit.ClassRule;
-import org.junit.Test;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
 import org.jvnet.hudson.test.JenkinsRule;
+import org.jvnet.hudson.test.junit.jupiter.WithJenkins;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.authority.AuthorityUtils;
 
-public class GitLabSCMSourceRealExecutorTest {
+@WithJenkins
+class GitLabSCMSourceRealExecutorTest {
 
-    @ClassRule
-    public static JenkinsRule j = new JenkinsRule();
+    private static JenkinsRule j;
+
+    @BeforeAll
+    static void setUp(JenkinsRule rule) {
+        j = rule;
+    }
 
     @Test
-    public void projectLookupDoesNotPublishMetadataAfterItsTimedOutTaskReturns() throws Exception {
+    void projectLookupDoesNotPublishMetadataAfterItsTimedOutTaskReturns() throws Exception {
         GitLabSCMSource source =
                 new GitLabSCMSourceBuilder("id", "server", "", "group", "group/project", "project").build();
         source.setIndexingTimeout(1);
@@ -129,7 +135,7 @@ public class GitLabSCMSourceRealExecutorTest {
     }
 
     @Test
-    public void positiveTimeoutCancelsRetrievalAndSuppressesLateObserverCallbacks() throws Exception {
+    void positiveTimeoutCancelsRetrievalAndSuppressesLateObserverCallbacks() throws Exception {
         try (GitLabFixture gitLab = new GitLabFixture(true)) {
             GitLabSCMSource source = newSource(gitLab);
             source.getGitlabProject();
@@ -140,8 +146,8 @@ public class GitLabSCMSourceRealExecutorTest {
                 Future<IOException> retrieval = caller.submit(() -> expectIOException(source, observer(observed)));
 
                 assertTrue(
-                        "Timed retrieval did not reach the blocked branch request",
-                        gitLab.branchRequestStarted.await(30, TimeUnit.SECONDS));
+                        gitLab.branchRequestStarted.await(30, TimeUnit.SECONDS),
+                        "Timed retrieval did not reach the blocked branch request");
                 IOException failure = retrieval.get(30, TimeUnit.SECONDS);
                 assertEquals("Operation timed out while fetching data from GitLab", failure.getMessage());
                 assertTrue(failure.getCause() instanceof TimeoutException);
@@ -157,12 +163,12 @@ public class GitLabSCMSourceRealExecutorTest {
     }
 
     @Test
-    public void timeoutDuringJenkinsfileProbeSuppressesLateObserverCallbacks() throws Exception {
+    void timeoutDuringJenkinsfileProbeSuppressesLateObserverCallbacks() throws Exception {
         checkBlockedJenkinsfileProbe(true);
     }
 
     @Test
-    public void disabledTimeoutAllowsJenkinsfileProbeToComplete() throws Exception {
+    void disabledTimeoutAllowsJenkinsfileProbeToComplete() throws Exception {
         checkBlockedJenkinsfileProbe(false);
     }
 
@@ -192,18 +198,16 @@ public class GitLabSCMSourceRealExecutorTest {
                     return null;
                 });
                 assertTrue(
-                        "Criteria did not reach the repository-file endpoint",
-                        gitLab.fileRequestStarted.await(30, TimeUnit.SECONDS));
+                        gitLab.fileRequestStarted.await(30, TimeUnit.SECONDS),
+                        "Criteria did not reach the repository-file endpoint");
                 if (timeoutEnabled) {
                     retrieval.get(30, TimeUnit.SECONDS);
                     assertEquals(
-                            "Retrieval must finish before the server sends the file",
                             1L,
-                            gitLab.releaseFile.getCount());
+                            gitLab.releaseFile.getCount(),
+                            "Retrieval must finish before the server sends the file");
                     worker.get().join(TimeUnit.SECONDS.toMillis(30));
-                    assertFalse(
-                            "Probe worker must exit without the repository-file response",
-                            worker.get().isAlive());
+                    assertFalse(worker.get().isAlive(), "Probe worker must exit without the repository-file response");
                     assertEquals(1L, observed.getCount());
                 } else {
                     assertThrows(TimeoutException.class, () -> retrieval.get(200, TimeUnit.MILLISECONDS));
@@ -230,7 +234,7 @@ public class GitLabSCMSourceRealExecutorTest {
     }
 
     @Test
-    public void multibranchIndexingCreatesPipelineJobFromJenkinsfile() throws Exception {
+    void multibranchIndexingCreatesPipelineJobFromJenkinsfile() throws Exception {
         try (GitLabFixture gitLab = new GitLabFixture(false)) {
             WorkflowMultiBranchProject project = multibranchProject("successful-indexing", gitLab, 0);
 
@@ -242,17 +246,17 @@ public class GitLabSCMSourceRealExecutorTest {
     }
 
     @Test
-    public void multibranchIndexingTimeoutDoesNotCreateLateJobsAndAllowsRetry() throws Exception {
+    void multibranchIndexingTimeoutDoesNotCreateLateJobsAndAllowsRetry() throws Exception {
         checkMultibranchCancellation(false);
     }
 
     @Test
-    public void abortingMultibranchIndexingDoesNotCreateLateJobsAndAllowsRetry() throws Exception {
+    void abortingMultibranchIndexingDoesNotCreateLateJobsAndAllowsRetry() throws Exception {
         checkMultibranchCancellation(true);
     }
 
     @Test
-    public void abortingMultibranchIndexingWaitsForActualJobCreationCallback() throws Exception {
+    void abortingMultibranchIndexingWaitsForActualJobCreationCallback() throws Exception {
         try (GitLabFixture gitLab = new GitLabFixture(false)) {
             WorkflowMultiBranchProject project = multibranchProject("aborted-job-creation", gitLab, 0);
             CountDownLatch callbackStarted = new CountDownLatch(1);
@@ -276,7 +280,7 @@ public class GitLabSCMSourceRealExecutorTest {
             try {
                 Future<?> indexing = scheduleIndexing(project);
                 assertTrue(
-                        "The real branch observer did not create a job", callbackStarted.await(30, TimeUnit.SECONDS));
+                        callbackStarted.await(30, TimeUnit.SECONDS), "The real branch observer did not create a job");
                 Executor executor = Executor.of(project.getComputation());
                 assertNotNull(executor);
                 executor.interrupt(Result.ABORTED);
@@ -288,9 +292,7 @@ public class GitLabSCMSourceRealExecutorTest {
                 assertIndexingResult(project, Result.ABORTED);
                 assertEquals(0L, callbackFinished.getCount());
                 workerThread.get().join(30_000);
-                assertFalse(
-                        "The job-creation worker must finish after abort",
-                        workerThread.get().isAlive());
+                assertFalse(workerThread.get().isAlive(), "The job-creation worker must finish after abort");
 
                 scheduleIndexing(project).get(30, TimeUnit.SECONDS);
                 assertIndexingResult(project, Result.SUCCESS);
@@ -314,8 +316,8 @@ public class GitLabSCMSourceRealExecutorTest {
             Future<?> indexing = scheduleIndexing(project);
             try {
                 assertTrue(
-                        "Multibranch indexing did not reach the Jenkinsfile probe",
-                        gitLab.fileRequestStarted.await(30, TimeUnit.SECONDS));
+                        gitLab.fileRequestStarted.await(30, TimeUnit.SECONDS),
+                        "Multibranch indexing did not reach the Jenkinsfile probe");
                 if (abort) {
                     Executor executor = Executor.of(project.getComputation());
                     assertNotNull(executor);
@@ -335,7 +337,7 @@ public class GitLabSCMSourceRealExecutorTest {
                 gitLab.releaseFile.countDown();
                 assertTrue(gitLab.fileResponseCompleted.await(30, TimeUnit.SECONDS));
                 j.waitUntilNoActivityUpTo(30_000);
-                assertNull("Cancelled indexing must not create a branch job", project.getItem("master"));
+                assertNull(project.getItem("master"), "Cancelled indexing must not create a branch job");
 
                 scheduleIndexing(project).get(30, TimeUnit.SECONDS);
                 assertIndexingResult(project, Result.SUCCESS);
@@ -366,26 +368,26 @@ public class GitLabSCMSourceRealExecutorTest {
 
     private static Future<?> scheduleIndexing(WorkflowMultiBranchProject project) {
         Queue.Item scheduled = project.scheduleBuild2(0);
-        assertNotNull("Indexing should be scheduled", scheduled);
+        assertNotNull(scheduled, "Indexing should be scheduled");
         return scheduled.getFuture();
     }
 
     private static void assertIndexingResult(WorkflowMultiBranchProject project, Result expected) throws IOException {
         assertEquals(
-                Files.readString(project.getComputation().getLogFile().toPath()),
                 expected,
-                project.getComputation().getResult());
+                project.getComputation().getResult(),
+                Files.readString(project.getComputation().getLogFile().toPath()));
     }
 
     private static void assertPipelineJob(WorkflowMultiBranchProject project) {
         WorkflowJob job = project.getItem("master");
-        assertNotNull("The real branch observer should create a Pipeline job", job);
+        assertNotNull(job, "The real branch observer should create a Pipeline job");
         assertTrue(job.getDefinition() instanceof SCMBinder);
-        assertNull("Indexing must not start a checkout in this fixture", job.getLastBuild());
+        assertNull(job.getLastBuild(), "Indexing must not start a checkout in this fixture");
     }
 
     @Test
-    public void standaloneProjectTimeoutClosesClientAndTerminatesWorkerWithoutResponse() throws Exception {
+    void standaloneProjectTimeoutClosesClientAndTerminatesWorkerWithoutResponse() throws Exception {
         try (GitLabFixture gitLab = new GitLabFixture(false, true);
                 GitLabApi api = Mockito.spy(new GitLabApi(
                         "http://127.0.0.1:" + gitLab.server.getAddress().getPort(), ""))) {
@@ -412,9 +414,7 @@ public class GitLabSCMSourceRealExecutorTest {
                 assertTrue(gitLab.projectRequestStarted.await(30, TimeUnit.SECONDS));
                 assertNotNull(worker.get());
                 worker.get().join(TimeUnit.SECONDS.toMillis(30));
-                assertFalse(
-                        "Project lookup worker must exit without a response",
-                        worker.get().isAlive());
+                assertFalse(worker.get().isAlive(), "Project lookup worker must exit without a response");
                 assertEquals(1L, gitLab.releaseProject.getCount());
                 Mockito.verify(api).setRequestTimeout(5000, 5000);
                 Mockito.verify(api).close();
@@ -429,7 +429,7 @@ public class GitLabSCMSourceRealExecutorTest {
     }
 
     @Test
-    public void disabledTimeoutWaitsForRetrievalToComplete() throws Exception {
+    void disabledTimeoutWaitsForRetrievalToComplete() throws Exception {
         try (GitLabFixture gitLab = new GitLabFixture(true)) {
             GitLabSCMSource source = newSource(gitLab);
             source.setIndexingTimeout(0);
@@ -454,7 +454,7 @@ public class GitLabSCMSourceRealExecutorTest {
     }
 
     @Test
-    public void interruptionCancelsRetrievalAndSuppressesLateObserverCallbacks() throws Exception {
+    void interruptionCancelsRetrievalAndSuppressesLateObserverCallbacks() throws Exception {
         try (GitLabFixture gitLab = new GitLabFixture(true)) {
             GitLabSCMSource source = newSource(gitLab);
             source.setIndexingTimeout(0);
@@ -484,7 +484,7 @@ public class GitLabSCMSourceRealExecutorTest {
     }
 
     @Test
-    public void interruptionWaitsForRunningObserverCallbackToFinish() throws Exception {
+    void interruptionWaitsForRunningObserverCallbackToFinish() throws Exception {
         try (GitLabFixture gitLab = new GitLabFixture(false)) {
             GitLabSCMSource source = newSource(gitLab);
             CountDownLatch callbackStarted = new CountDownLatch(1);
@@ -541,7 +541,7 @@ public class GitLabSCMSourceRealExecutorTest {
     }
 
     @Test
-    public void retrievalPreservesCallerAuthenticationOnWorkerThread() throws Exception {
+    void retrievalPreservesCallerAuthenticationOnWorkerThread() throws Exception {
         try (GitLabFixture gitLab = new GitLabFixture(false)) {
             GitLabSCMSource source = newSource(gitLab);
             source.setIndexingTimeout(5);

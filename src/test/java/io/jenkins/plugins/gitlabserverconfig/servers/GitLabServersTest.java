@@ -21,7 +21,7 @@ import java.util.logging.Level;
 import jenkins.model.Jenkins;
 import org.acegisecurity.Authentication;
 import org.jenkinsci.plugins.plaincredentials.StringCredentials;
-import org.jetbrains.annotations.NotNull;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.jvnet.hudson.test.JenkinsRule;
 import org.jvnet.hudson.test.LogRecorder;
@@ -34,6 +34,11 @@ class GitLabServersTest {
 
     private final LogRecorder logger =
             new LogRecorder().record(OldDataMonitor.class, Level.FINE).capture(50);
+
+    @AfterEach
+    void tearDown() {
+        logger.close();
+    }
 
     @LocalData
     @Test
@@ -61,7 +66,7 @@ class GitLabServersTest {
     @TestExtension("migrationToCredentials")
     public static class CredentialsProviderThatRequiresDescriptorLookup extends CredentialsProvider {
         @Override
-        public <C extends Credentials> @NotNull List<C> getCredentials(
+        public <C extends Credentials> @NonNull List<C> getCredentials(
                 @NonNull Class<C> type,
                 @Nullable ItemGroup itemGroup,
                 @Nullable Authentication authentication,
