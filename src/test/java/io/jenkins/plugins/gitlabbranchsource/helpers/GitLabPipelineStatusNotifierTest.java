@@ -31,8 +31,10 @@ import org.gitlab4j.api.GitLabApiException;
 import org.gitlab4j.api.MergeRequestApi;
 import org.gitlab4j.api.Pager;
 import org.gitlab4j.api.models.CommitStatus;
+import org.gitlab4j.api.models.CommitStatusFilter;
 import org.gitlab4j.api.models.MergeRequest;
 import org.gitlab4j.api.models.Pipeline;
+import org.gitlab4j.api.models.PipelineStatus;
 import org.gitlab4j.models.Constants;
 import org.junit.Before;
 import org.junit.Test;
@@ -833,6 +835,194 @@ public class GitLabPipelineStatusNotifierTest {
         } finally {
             pool.shutdownNow();
         }
+    }
+
+    @Test
+    public void should_pin_active_and_unresolved_states_during_cache_churn() throws Exception {
+        GitLabApi api = Mockito.mock(GitLabApi.class);
+        CommitsApi commitsApi = Mockito.mock(CommitsApi.class);
+        MergeRequestApi mrApi = Mockito.mock(MergeRequestApi.class);
+        Mockito.when(api.getGitLabServerUrl()).thenReturn("https://gitlab.example.com");
+        Mockito.when(api.getCommitsApi()).thenReturn(commitsApi);
+        Mockito.when(api.getMergeRequestApi()).thenReturn(mrApi);
+
+        MergeRequest mr = new MergeRequest();
+        mr.setSourceProjectId(99L);
+        Mockito.when(mrApi.getMergeRequest("target/project", 123L)).thenReturn(mr);
+
+        Pipeline mrPipe500 = pipeline(500L, 42L, "source-sha", "refs/merge-requests/123/head", "merge_request_event");
+        Pipeline mrPipe505 = pipeline(505L, 42L, "source-sha", "refs/merge-requests/123/head", "merge_request_event");
+        Pager<Pipeline> emptyPager = pagerOf(Collections.emptyList());
+        Pager<Pipeline> runningPager = pagerOf(Collections.singletonList(mrPipe500));
+        Pager<Pipeline> successPager = pagerOf(Arrays.asList(mrPipe505, mrPipe500));
+        Mockito.when(mrApi.getMergeRequestPipelines(eq("target/project"), eq(123L), anyInt()))
+                .thenReturn(emptyPager, runningPager, successPager);
+
+        // Churn helper for unrelated MRs
+        Mockito.when(mrApi.getMergeRequestPipelines(eq("churn/project"), anyLong(), anyInt()))
+                .thenAnswer(inv -> {
+                    long iid = inv.getArgument(1);
+                    return pagerOf(Collections.singletonList(pipeline(
+                            10_000L + iid,
+                            77L,
+                            "churn-sha-" + iid,
+                            "refs/merge-requests/" + iid + "/head",
+                            "merge_request_event")));
+                });
+
+        CountDownLatch pendingInFlight = new CountDownLatch(1);
+        CountDownLatch allowPendingComplete = new CountDownLatch(1);
+        Mockito.when(commitsApi.addCommitStatus(
+                        eq(99L), eq("source-sha"), eq(Constants.CommitBuildState.PENDING), Mockito.any()))
+                .thenAnswer(inv -> {
+                    pendingInFlight.countDown();
+                    assertThat(allowPendingComplete.await(5, TimeUnit.SECONDS), is(true));
+                    CommitStatus created = new CommitStatus();
+                    created.setPipelineId(100L);
+                    return created;
+                });
+
+        SCMRevision revision = mrRevision(123L, "fork/project", "feature-branch", "source-sha");
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            Future<Boolean> pendingFuture = pool.submit(() -> {
+                CommitStatus pending = new CommitStatus();
+                pending.setName("jenkinsci/mr-head");
+                return GitLabPipelineStatusNotifier.sendCommitStatus(
+                        api,
+                        "target/project",
+                        "source-sha",
+                        Constants.CommitBuildState.PENDING,
+                        pending,
+                        revision,
+                        null);
+            });
+            assertThat(pendingInFlight.await(5, TimeUnit.SECONDS), is(true));
+
+            // Churn 1,200 other keys while PENDING holds the monitor
+            for (long i = 1; i <= 1200; i++) {
+                SCMRevision churnRev = mrRevision(i, "churn/project", "b-" + i, "churn-sha-" + i);
+                CommitStatus churnStatus = new CommitStatus();
+                churnStatus.setName("jenkinsci/mr-head");
+                GitLabPipelineStatusNotifier.sendCommitStatus(
+                        api,
+                        "churn/project",
+                        "churn-sha-" + i,
+                        Constants.CommitBuildState.SUCCESS,
+                        churnStatus,
+                        churnRev);
+            }
+
+            // RUNNING for the same key must still serialize behind the pinned monitor
+            Future<Boolean> runningFuture = pool.submit(() -> {
+                CommitStatus running = new CommitStatus();
+                running.setName("jenkinsci/mr-head");
+                return GitLabPipelineStatusNotifier.sendCommitStatus(
+                        api,
+                        "target/project",
+                        "source-sha",
+                        Constants.CommitBuildState.RUNNING,
+                        running,
+                        revision,
+                        null);
+            });
+
+            allowPendingComplete.countDown();
+            assertThat(pendingFuture.get(5, TimeUnit.SECONDS), is(true));
+            assertThat(runningFuture.get(5, TimeUnit.SECONDS), is(true));
+
+            Mockito.verify(commitsApi)
+                    .addCommitStatus(eq(99L), eq("source-sha"), eq(Constants.CommitBuildState.CANCELED), Mockito.any());
+            Mockito.verify(commitsApi, Mockito.never())
+                    .addCommitStatus(eq(42L), eq("source-sha"), eq(Constants.CommitBuildState.CANCELED), Mockito.any());
+
+            // Churn another 1,200 keys while RUNNING on #500 is unresolved (inUseCount == 0, running == true)
+            for (long i = 1201; i <= 2400; i++) {
+                SCMRevision churnRev = mrRevision(i, "churn/project", "b-" + i, "churn-sha-" + i);
+                CommitStatus churnStatus = new CommitStatus();
+                churnStatus.setName("jenkinsci/mr-head");
+                GitLabPipelineStatusNotifier.sendCommitStatus(
+                        api,
+                        "churn/project",
+                        "churn-sha-" + i,
+                        Constants.CommitBuildState.SUCCESS,
+                        churnStatus,
+                        churnRev);
+            }
+
+            // Completion switches to newer #505 and must still reconcile pinned #500
+            CommitStatus success = new CommitStatus();
+            success.setName("jenkinsci/mr-head");
+            GitLabPipelineStatusNotifier.sendCommitStatus(
+                    api, "target/project", "source-sha", Constants.CommitBuildState.SUCCESS, success, revision);
+
+            ArgumentCaptor<CommitStatus> captor = ArgumentCaptor.forClass(CommitStatus.class);
+            Mockito.verify(commitsApi, Mockito.times(2))
+                    .addCommitStatus(
+                            eq(42L), eq("source-sha"), eq(Constants.CommitBuildState.SUCCESS), captor.capture());
+            assertThat(captor.getAllValues().get(0).getPipelineId(), is(505L));
+            assertThat(captor.getAllValues().get(1).getPipelineId(), is(500L));
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    public void should_recover_and_reconcile_open_previous_pipeline_after_restart() throws Exception {
+        GitLabApi api = Mockito.mock(GitLabApi.class);
+        CommitsApi commitsApi = Mockito.mock(CommitsApi.class);
+        MergeRequestApi mrApi = Mockito.mock(MergeRequestApi.class);
+        Mockito.when(api.getGitLabServerUrl()).thenReturn("https://gitlab.example.com");
+        Mockito.when(api.getCommitsApi()).thenReturn(commitsApi);
+        Mockito.when(api.getMergeRequestApi()).thenReturn(mrApi);
+
+        Pipeline preRestartPipeline =
+                pipeline(500L, 42L, "source-sha", "refs/merge-requests/123/head", "merge_request_event");
+        preRestartPipeline.setStatus(PipelineStatus.RUNNING);
+        Pipeline unrelatedCompleted =
+                pipeline(490L, 42L, "source-sha", "refs/merge-requests/123/head", "merge_request_event");
+        unrelatedCompleted.setStatus(PipelineStatus.SUCCESS);
+        Pipeline postRestartNewer =
+                pipeline(505L, 42L, "source-sha", "refs/merge-requests/123/head", "merge_request_event");
+        postRestartNewer.setStatus(PipelineStatus.RUNNING);
+
+        Pager<Pipeline> runningPager = pagerOf(Collections.singletonList(preRestartPipeline));
+        Pager<Pipeline> completionPager =
+                pagerOf(Arrays.asList(postRestartNewer, preRestartPipeline, unrelatedCompleted));
+        Mockito.when(mrApi.getMergeRequestPipelines(eq("target/project"), eq(123L), anyInt()))
+                .thenReturn(runningPager, completionPager);
+
+        // GitLab reports jenkinsci/mr-head is still "running" on preRestartPipeline #500
+        CommitStatus openOn500 = new CommitStatus();
+        openOn500.setId(10L);
+        openOn500.setName("jenkinsci/mr-head");
+        openOn500.setPipelineId(500L);
+        openOn500.setStatus("running");
+        Mockito.when(commitsApi.getCommitStatuses(eq(42L), eq("source-sha"), Mockito.any(CommitStatusFilter.class)))
+                .thenReturn(Collections.singletonList(openOn500));
+
+        SCMRevision revision = mrRevision(123L, "target/project", "feature-branch", "source-sha");
+
+        // 1. Before restart: RUNNING posted to #500
+        CommitStatus running = new CommitStatus();
+        running.setName("jenkinsci/mr-head");
+        GitLabPipelineStatusNotifier.sendCommitStatus(
+                api, "target/project", "source-sha", Constants.CommitBuildState.RUNNING, running, revision);
+
+        // 2. Simulate Jenkins restart wiping all in-memory tracking state
+        GitLabPipelineStatusNotifier.clearTrackedMergeRequestStatuses();
+
+        // 3. After restart: completion selects newer #505, recovers open #500 from GitLab, and reconciles both
+        CommitStatus success = new CommitStatus();
+        success.setName("jenkinsci/mr-head");
+        GitLabPipelineStatusNotifier.sendCommitStatus(
+                api, "target/project", "source-sha", Constants.CommitBuildState.SUCCESS, success, revision);
+
+        ArgumentCaptor<CommitStatus> captor = ArgumentCaptor.forClass(CommitStatus.class);
+        Mockito.verify(commitsApi, Mockito.times(2))
+                .addCommitStatus(eq(42L), eq("source-sha"), eq(Constants.CommitBuildState.SUCCESS), captor.capture());
+        assertThat(captor.getAllValues().get(0).getPipelineId(), is(505L));
+        assertThat(captor.getAllValues().get(1).getPipelineId(), is(500L));
     }
 
     private static MergeRequestSCMRevision mrRevision(
